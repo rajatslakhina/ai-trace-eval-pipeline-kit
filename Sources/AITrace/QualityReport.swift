@@ -81,6 +81,9 @@ public enum QualityEstimator {
         }
         let binomial = rate * (1 - rate)
         let variance = binomial / sumW + samplingTerm / (sumW * sumW)
+        // Astronomically large weights (≈1e154 and up) overflow the sums; an
+        // interval built from that would be meaningless, so refuse it.
+        guard variance.isFinite, samplingTerm.isFinite else { return nil }
         // At rate 0 or 1 every residual is 0 and the variance is 0: fall back
         // to N̂ so Wilson still returns a sensible one-sided interval.
         let nEff: Double = (binomial > 0 && variance > 0) ? min(sumW, binomial / variance) : sumW

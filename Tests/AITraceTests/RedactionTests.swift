@@ -13,6 +13,14 @@ final class PIIScrubberTests: XCTestCase {
         XCTAssertTrue(scrubbed.contains(PIIScrubber.numberPlaceholder))
     }
 
+    func testNumbersSplitByTabsNoBreakSpacesOrEnDashesAreScrubbed() throws {
+        for card in ["4111\t1111\t1111\t1111", "4111\u{00A0}1111\u{00A0}1111\u{00A0}1111",
+                     "+44\u{202F}7700\u{202F}900123", "4111\u{2013}1111\u{2013}1111\u{2013}1111"] {
+            let scrubbed = try XCTUnwrap(PIIScrubber().scrub("pay " + card + " now"))
+            XCTAssertEqual(scrubbed, "pay [number] now", card.debugDescription)
+        }
+    }
+
     func testLeavesShortNumbersAndOrdinaryProseAlone() throws {
         let text = "Summarize the 3 points from chapter 12 in 200 words."
         XCTAssertEqual(PIIScrubber().scrub(text), text)
@@ -126,6 +134,9 @@ final class RedactionPolicyTests: XCTestCase {
         XCTAssertEqual(upload.modelID, "claude-sonnet-4-5-20250929")
         XCTAssertEqual(upload.id, "4F1C2E0A-7B7D-4C55-9C1E-2B9D2D0F6A11")
         XCTAssertEqual(Identifier.sanitizeLabel("http_503"), "http_503")
+        XCTAssertEqual(Identifier.sanitizeLabel("4111_1111_1111_1111"), Identifier.invalid)
+        XCTAssertEqual(Identifier.sanitizeLabel("4111:1111:1111:1111"), Identifier.invalid)
+        XCTAssertEqual(Identifier.sanitizeLabel("41111111111111111"), Identifier.invalid)
         XCTAssertEqual(Identifier.sanitizeLabel("Sam.Rivera"), "Sam.Rivera", "a single word still passes: a documented limit")
     }
 

@@ -12,20 +12,27 @@ public enum ConsentState: String, Codable, Sendable, CaseIterable {
 ///
 /// This is deliberately a *second* line of defence. The first is structural:
 /// without `ConsentState.contentSharing` no prompt or response text is on the
-/// wire, and the identifier fields cannot carry prose. When content *is*
+/// wire, and the identifier fields cannot hold spaces or `@`. When content *is*
 /// shared, the scrubber replaces ASCII email addresses and runs of eight or
-/// more digits joined by spaces, `-`, `(`, `)` or `.` (optionally led by `+`),
-/// then truncates at a word boundary. Known misses, listed in the README:
-/// names, street addresses, non-ASCII addresses (`josé@…` keeps `josé`), and
-/// numbers split by `/`, `_` or line breaks.
+/// more digits joined by the separators listed on `numberPattern` (optionally
+/// led by `+`), then truncates at a word boundary. Known misses, listed in the
+/// README: names and street addresses; an address with a non-ASCII character
+/// next to the `@` or in its domain (`josé@example.com`, `ann@exämple.com`)
+/// passes whole, and one whose non-ASCII part is further from the `@` keeps
+/// that part (`josé.garcia@…` keeps `josé`); numbers split by anything else
+/// (`/`, `_`, `,`, line breaks).
 public struct PIIScrubber: Sendable, Equatable {
     public static let emailPlaceholder = "[email]"
     public static let numberPlaceholder = "[number]"
 
     static let emailPattern = #"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}"#
-    /// Eight or more characters of digits and common separators that start and
-    /// end on a digit. Over-redacts dates like 2026-12-01 on purpose.
-    static let numberPattern = #"\+?\d[\d \-().]{6,}\d"#
+    /// Eight or more characters of digits and number separators (ASCII space,
+    /// tab, no-break space U+00A0, narrow no-break space U+202F, `-`, en dash
+    /// `–`, `(`, `)`, `.`) that start and end on a digit. Over-redacts dates
+    /// like 2026-12-01 on purpose.
+    static let numberPattern = #"\+?\d[\d \t\u00A0\u202F\-\u2013().]{6,}\d"#
+    /// The same separator set, for trimming a number cut by the scan window.
+    static let numberSeparators: Set<Character> = [" ", "\t", "\u{00A0}", "\u{202F}", "-", "\u{2013}", "(", ")", ".", "+"]
 
     public let maxCharacters: Int
 
@@ -88,7 +95,7 @@ public struct PIIScrubber: Sendable, Equatable {
     static func droppingPartialTrailingToken(_ text: String) -> String {
         var result = text
         while let last = result.last, !last.isWhitespace { result.removeLast() }
-        while let last = result.last, last.isNumber || " -().+".contains(last) || last.isWhitespace {
+        while let last = result.last, last.isNumber || numberSeparators.contains(last) || last.isWhitespace {
             result.removeLast()
         }
         return result

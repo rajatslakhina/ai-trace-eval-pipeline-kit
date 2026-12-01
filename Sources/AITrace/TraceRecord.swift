@@ -102,10 +102,12 @@ public enum SamplingReason: String, Codable, Sendable, CaseIterable {
 
 /// The wire schema: the only shape that ever leaves the device.
 ///
-/// Every string field except `content` has been through `Identifier.sanitize`
-/// (and `feature` / `errorCode` through the stricter `Identifier.sanitizeLabel`),
-/// so a feature cannot put prose, an email address or a long number into them.
-/// A single word (a first name, say) still passes the whitelist: set these
+/// Every string field except `content` has been through `Identifier.sanitize`:
+/// at most 64 characters from `[A-Za-z0-9._:-]`, so no spaces and no `@`.
+/// `feature` and `errorCode` also go through `Identifier.sanitizeLabel`, which
+/// refuses runs of eight or more digits; `modelID`, `promptVersion` and `id`
+/// accept any digits (version dates, UUIDs). Any space-free string still
+/// passes, including joined words such as `sam-rivera-london`, so set these
 /// fields from code constants, never from user input. `content` is `nil`
 /// unless the user granted content sharing.
 public struct UploadTrace: Codable, Sendable, Equatable {
@@ -214,7 +216,10 @@ public enum Identifier {
         let candidate = sanitize(value)
         guard candidate != invalid else { return invalid }
         guard let number = PIIScrubber.compiled?.number else { return invalid } // fail closed
-        let range = NSRange(candidate.startIndex..<candidate.endIndex, in: candidate)
-        return number.firstMatch(in: candidate, options: [], range: range) == nil ? candidate : invalid
+        // `_` and `:` are legal identifier characters but not number
+        // separators; treat them as `-` so `4111_1111_1111_1111` is caught too.
+        let probe = String(candidate.map { $0 == "_" || $0 == ":" ? "-" : $0 })
+        let range = NSRange(probe.startIndex..<probe.endIndex, in: probe)
+        return number.firstMatch(in: probe, options: [], range: range) == nil ? candidate : invalid
     }
 }

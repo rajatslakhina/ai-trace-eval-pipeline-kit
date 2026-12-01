@@ -90,6 +90,10 @@ final class QualityEstimatorTests: XCTestCase {
         XCTAssertEqual(estimate.effectiveSampleSize, 15.831_775_700_934_58, accuracy: 1e-9)
     }
 
+    func testOverflowingWeightsYieldNoEstimateRatherThanAZeroWidthInterval() {
+        XCTAssertNil(QualityEstimator.estimate([(weight: 1e170, hit: true), (weight: 1e170, hit: false)]))
+    }
+
     func testAllTailSampleHasNoSamplingVarianceAndRateZeroStillGetsAnInterval() throws {
         let tail = try XCTUnwrap(QualityEstimator.estimate((0..<100).map { (weight: 1.0, hit: $0 < 10) }))
         XCTAssertEqual(tail.effectiveSampleSize, 100, accuracy: 1e-9)
@@ -218,7 +222,12 @@ final class RegressionVerdictTests: XCTestCase {
             t.feedback = i < negatives ? .negative : .unrated
             return t
         }
-        return QualityReport.cohorts(from: traces)[0]
+        guard let first = QualityReport.cohorts(from: traces).first else {
+            XCTFail("no cohort built")
+            return CohortQuality(key: CohortKey(modelID: model, promptVersion: ""), traceCount: 0,
+                                 negativeFeedback: nil, failure: nil)
+        }
+        return first
     }
 
     func testFlagsARegressionOnlyWhenIntervalsSeparate() {

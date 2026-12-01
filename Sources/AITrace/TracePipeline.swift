@@ -190,6 +190,9 @@ public actor TracePipeline {
     /// is mid-retry (its payload is rebuilt from the buffer before each
     /// attempt, so the next attempt goes out without text).
     ///
+    /// A batch already on the wire when consent is revoked still carries its
+    /// text; if the server commits it, it stays until the backend deletes it.
+    ///
     /// It does not touch a snapshot already saved to disk: until the app saves
     /// again, the last `FileSnapshotStore` file keeps the text. Use
     /// `revokeContentSharing(persistingTo:)` to revoke and re-save in one step.
