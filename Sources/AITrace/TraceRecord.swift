@@ -49,8 +49,10 @@ public struct TraceRecord: Sendable, Equatable {
     public var recordedAt: Date
     public var content: TraceContent?
 
-    /// Negative durations and counts are clamped to zero rather than rejected:
-    /// a clock skew bug in a feature should not cost us the whole trace.
+    /// Negative durations and counts are clamped to zero rather than rejected
+    /// (here, and again when `RedactionPolicy` builds the wire type, so a value
+    /// assigned after init is clamped too): a clock-skew bug in a feature
+    /// should not cost us the whole trace.
     public init(
         id: String = UUID().uuidString,
         feature: String,

@@ -63,7 +63,10 @@ public enum RecordOutcome: Sendable, Equatable {
 /// How a `flush` ended.
 public enum FlushResult: Sendable, Equatable {
     /// Every idle trace was offered once. Traces the server did not mention
-    /// stay buffered for the next flush. `sent` counts traces that left the buffer.
+    /// stay buffered for the next flush. `sent` counts traces settled by a
+    /// receipt (accepted, duplicate, or rejected per id); traces dropped with a
+    /// permanently failed batch or as undeliverable are counted only in
+    /// `PipelineStats`.
     case drained(sent: Int)
     /// A batch kept failing transiently; its traces are back in the buffer.
     case gaveUp(sent: Int)

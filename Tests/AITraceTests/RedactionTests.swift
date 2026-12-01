@@ -67,6 +67,20 @@ final class RedactionPolicyTests: XCTestCase {
         XCTAssertEqual(content.response, "Noted, Ann.") // names are not detected: a documented limit
     }
 
+    /// Fields mutated after init skip TraceRecord's clamps; the wire type
+    /// clamps them again, and a free-text id is replaced too.
+    func testValuesAssignedAfterInitAreStillClampedAndSanitisedOnTheWire() {
+        var record = makeRecord(id: "free text id")
+        record.totalMilliseconds = -5
+        record.inputTokens = -1
+        record.toolCallCount = .min
+        let upload = RedactionPolicy().makeUpload(record, reason: .head, inclusionProbability: 0.1, consent: .metadataOnly)
+        XCTAssertEqual(upload.totalMilliseconds, 0)
+        XCTAssertEqual(upload.inputTokens, 0)
+        XCTAssertEqual(upload.toolCallCount, 0)
+        XCTAssertEqual(upload.id, Identifier.invalid)
+    }
+
     func testFreeTextInIdentifierFieldsIsReplacedWholesale() {
         var record = makeRecord(feature: "user typed: call me at 555 0100 0000")
         record.errorCode = "timeout while sending bob@example.com"

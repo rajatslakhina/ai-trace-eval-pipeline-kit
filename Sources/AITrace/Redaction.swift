@@ -87,17 +87,19 @@ public struct RedactionPolicy: Sendable, Equatable {
         consent: ConsentState
     ) -> UploadTrace {
         UploadTrace(
-            id: record.id,
+            id: Identifier.sanitize(record.id), // TracePipeline rejects ids this would change
             feature: Identifier.sanitize(record.feature),
             modelID: Identifier.sanitize(record.modelID),
             promptVersion: Identifier.sanitize(record.promptVersion),
             outcome: record.outcome,
             errorCode: record.errorCode.map(Identifier.sanitize),
-            ttftMilliseconds: record.ttftMilliseconds,
-            totalMilliseconds: record.totalMilliseconds,
-            inputTokens: record.inputTokens,
-            outputTokens: record.outputTokens,
-            toolCallCount: record.toolCallCount,
+            // Clamped again here: TraceRecord's fields are public vars, so a
+            // value set after init has not been through its clamps.
+            ttftMilliseconds: max(0, record.ttftMilliseconds),
+            totalMilliseconds: max(0, record.totalMilliseconds),
+            inputTokens: max(0, record.inputTokens),
+            outputTokens: max(0, record.outputTokens),
+            toolCallCount: max(0, record.toolCallCount),
             feedback: record.feedback,
             recordedAt: record.recordedAt,
             samplingReason: reason,
