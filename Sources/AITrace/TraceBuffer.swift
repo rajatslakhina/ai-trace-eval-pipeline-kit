@@ -90,7 +90,8 @@ public struct TraceBuffer: Sendable {
         var freedBytes = 0
         func fits() -> Bool {
             let countAfter = entries.count - victims.count + 1
-            let bytesAfter = totalBytes - freedBytes + size
+            // Subtract before adding, and saturate, so no byte total can trap.
+            let bytesAfter = max(0, totalBytes - freedBytes).saturatingAdd(size)
             return countAfter <= limits.maxCount && bytesAfter <= limits.maxBytes
         }
         if !fits() {
@@ -187,13 +188,15 @@ public struct TraceBuffer: Sendable {
     }
 
     /// Drops prompt/response text from every buffered trace (consent revoked).
-    /// `resize` recomputes each trace's encoded size. Returns how many traces changed.
+    /// `resize` recomputes each trace's encoded size; removing text can only
+    /// shrink a trace, so the result is clamped to `0...oldSize` and the byte
+    /// cap keeps holding whatever `resize` returns. Returns how many traces changed.
     @discardableResult
     public mutating func stripContent(resize: (UploadTrace) -> Int) -> Int {
         var changed = 0
         for index in entries.indices where entries[index].upload.content != nil {
             entries[index].upload.content = nil
-            let newBytes = max(0, resize(entries[index].upload))
+            let newBytes = min(entries[index].bytes, max(0, resize(entries[index].upload)))
             totalBytes = max(0, totalBytes - entries[index].bytes).saturatingAdd(newBytes)
             entries[index].bytes = newBytes
             changed += 1

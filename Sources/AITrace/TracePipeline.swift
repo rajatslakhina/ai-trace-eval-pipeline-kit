@@ -11,7 +11,8 @@ public struct PipelineStats: Sendable, Equatable {
     public var recorded = 0
     /// Traces loaded from a snapshot at init.
     public var restored = 0
-    /// Snapshot traces that no longer fit (for example, the limits shrank).
+    /// Snapshot traces refused on restore: invalid (bad id, schema version or
+    /// inclusion probability), or no longer fitting (for example, the limits shrank).
     /// `restored + rejectedOnRestore` equals the snapshot's length.
     public var rejectedOnRestore = 0
     public var sampledOut = 0
@@ -33,6 +34,17 @@ public struct PipelineStats: Sendable, Equatable {
 
     public var rejectedAtAdmissionTotal: Int {
         rejectedAtAdmission.values.reduce(0) { $0.saturatingAdd($1) }
+    }
+
+    /// Traces the sampler chose to keep that will never reach storage:
+    /// evicted, refused at admission, refused on restore, dropped as
+    /// undeliverable, or rejected by the server. Each one silently changes
+    /// the real inclusion probability of the traces that did arrive, so
+    /// weighted estimates are only trustworthy while this is zero (and the
+    /// ingest side reports no storage evictions either).
+    public var lostAfterSampling: Int {
+        [evicted, rejectedAtAdmissionTotal, rejectedOnRestore, droppedUndeliverable, rejectedByServer]
+            .reduce(0) { $0.saturatingAdd($1) }
     }
 
     mutating func bump(_ keyPath: WritableKeyPath<PipelineStats, Int>, by amount: Int = 1) {
@@ -122,10 +134,13 @@ public actor TracePipeline {
         var buffer = TraceBuffer(limits: limits)
         var restoreRejections = 0
         for trace in snapshot {
-            // A restored trace keeps its original sampling decision and
-            // inclusion probability; content is re-checked against consent.
-            var trace = trace
-            if consent != .contentSharing { trace.content = nil }
+            // A snapshot is input like any other: it may come from an older
+            // build or a tampered file, so it goes back through the same
+            // boundary as a fresh record before it can be uploaded.
+            guard let trace = Self.revalidate(trace, consent: consent, redaction: redaction) else {
+                restoreRejections += 1
+                continue
+            }
             let bytes = Self.encodedSize(trace, encoder: encoder)
             switch buffer.admit(trace, bytes: bytes, priority: trace.samplingReason.isTail ? .tail : .head) {
             case let .success(evicted):
@@ -169,7 +184,13 @@ public actor TracePipeline {
 
     /// Changes consent for future traces. Revoking content sharing also strips
     /// text from every trace still on the device, including any batch that is
-    /// mid-retry (its payload is rebuilt from the buffer before each attempt).
+    /// mid-retry (its payload is rebuilt from the buffer before each attempt,
+    /// so the next attempt goes out without text).
+    ///
+    /// It cannot recall text the server already committed. That includes a
+    /// batch whose acknowledgement was lost: the server kept the first copy,
+    /// and the stripped resend is answered "duplicate". Deleting committed
+    /// text by trace id is the backend's job.
     public func updateConsent(_ newConsent: ConsentState) {
         consent = newConsent
         guard newConsent != .contentSharing else { return }
@@ -264,6 +285,23 @@ public actor TracePipeline {
 
     /// Everything still on the device, for `SnapshotStore` to persist.
     public func pendingSnapshot() -> [UploadTrace] { buffer.snapshot }
+
+    /// Re-applies the wire-boundary rules to a restored trace: a valid id and
+    /// schema version, a usable inclusion probability, whitelisted identifier
+    /// fields, and content only under content-sharing consent (re-scrubbed).
+    /// Returns `nil` for a trace that must not be uploaded.
+    static func revalidate(_ trace: UploadTrace, consent: ConsentState, redaction: RedactionPolicy) -> UploadTrace? {
+        guard trace.schemaVersion == UploadTrace.currentSchemaVersion,
+              Identifier.sanitize(trace.id) == trace.id,
+              trace.estimatorWeight != nil else { return nil }
+        var trace = trace
+        trace.feature = Identifier.sanitize(trace.feature)
+        trace.modelID = Identifier.sanitize(trace.modelID)
+        trace.promptVersion = Identifier.sanitize(trace.promptVersion)
+        trace.errorCode = trace.errorCode.map(Identifier.sanitize)
+        trace.content = redaction.content(trace.content, consent: consent)
+        return trace
+    }
 
     static func encodedSize(_ trace: UploadTrace, encoder: JSONEncoder) -> Int {
         // Encoding a value type with only Codable stdlib members cannot fail in

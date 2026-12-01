@@ -2,19 +2,28 @@
 /// candidate model, with known true quality, pushed through the real
 /// pipeline (sampling → redaction → buffer → retries → idempotent ingest →
 /// weighted estimate). Used by the demo and by the end-to-end tests.
+///
+/// Every numeric field is clamped to a valid range both in `init` and on
+/// assignment, so a scenario can never make `run` trap.
 public struct ModelSwapScenario: Sendable, Equatable {
+    /// Model and prompt ids must be valid `Identifier`s, or they are sent as
+    /// `invalid-identifier` and the two cohorts cannot be told apart.
     public var baselineModel: String
     public var candidateModel: String
     public var promptVersion: String
-    public var tracesPerCohort: Int
-    public var baselineNegativeRate: Double
-    public var candidateNegativeRate: Double
-    public var baselineFailureRate: Double
-    public var candidateFailureRate: Double
+    public var tracesPerCohort: Int { didSet { tracesPerCohort = max(0, tracesPerCohort) } }
+    public var baselineNegativeRate: Double { didSet { baselineNegativeRate = baselineNegativeRate.clampedUnit } }
+    public var candidateNegativeRate: Double { didSet { candidateNegativeRate = candidateNegativeRate.clampedUnit } }
+    public var baselineFailureRate: Double { didSet { baselineFailureRate = baselineFailureRate.clampedUnit } }
+    public var candidateFailureRate: Double { didSet { candidateFailureRate = candidateFailureRate.clampedUnit } }
     /// Probability that an interaction gets a thumbs-up (the rest of the
     /// non-negative traffic is unrated).
-    public var positiveRate: Double
-    public var headRate: Double
+    public var positiveRate: Double { didSet { positiveRate = positiveRate.clampedUnit } }
+    public var headRate: Double { didSet { headRate = headRate.clampedUnit } }
+    /// Interactions per cohort between flushes. Large values with small
+    /// `limits` put the buffer under pressure, which is how the demo shows
+    /// eviction biasing the estimate.
+    public var flushEvery: Int { didSet { flushEvery = max(1, flushEvery) } }
     public var faults: FaultPlan
     public var limits: BufferLimits
     public var seed: UInt64
@@ -30,6 +39,7 @@ public struct ModelSwapScenario: Sendable, Equatable {
         candidateFailureRate: Double = 0.012,
         positiveRate: Double = 0.10,
         headRate: Double = 0.10,
+        flushEvery: Int = 50,
         faults: FaultPlan = FaultPlan(unavailableProbability: 0.10, lostAckProbability: 0.10, seed: 7),
         limits: BufferLimits = BufferLimits(maxCount: 20_000, maxBytes: 50_000_000),
         seed: UInt64 = 2026
@@ -44,6 +54,7 @@ public struct ModelSwapScenario: Sendable, Equatable {
         self.candidateFailureRate = candidateFailureRate.clampedUnit
         self.positiveRate = positiveRate.clampedUnit
         self.headRate = headRate.clampedUnit
+        self.flushEvery = max(1, flushEvery)
         self.faults = faults
         self.limits = limits
         self.seed = seed
@@ -58,6 +69,7 @@ public struct ModelSwapResult: Sendable, Equatable {
     public let scenario: ModelSwapScenario
     /// The real rates in the generated population, before any sampling.
     public let trueNegativeRate: [CohortKey: Double]
+    public let trueFailureRate: [CohortKey: Double]
     /// Rates read off the stored traces as if they were a uniform sample (wrong on purpose).
     public let naiveNegativeRate: [CohortKey: Double]
     public let cohorts: [CohortQuality]
@@ -67,33 +79,39 @@ public struct ModelSwapResult: Sendable, Equatable {
     public let ledger: LedgerStats
     public let storedTraces: Int
     public let stillBuffered: Int
+    /// The calling task was cancelled before the replay finished; the other
+    /// fields describe the partial run.
+    public let cancelled: Bool
 }
 
 public enum ModelSwapReplay {
-    /// Runs `scenario` to completion. Deterministic for a given scenario.
+    /// Runs `scenario` to completion (or until the calling task is cancelled).
+    /// Deterministic for a given scenario.
     public static func run(
         _ scenario: ModelSwapScenario, policy: RegressionPolicy = RegressionPolicy()
     ) async -> ModelSwapResult {
         let ledger = InMemoryIngestLedger(faults: scenario.faults)
-        let batchSize = 50
         let pipeline = TracePipeline(
             sink: ledger,
             sampling: SamplingPolicy(headRate: scenario.headRate, salt: "replay-\(scenario.seed)"),
             limits: scenario.limits,
             retry: RetryPolicy(maxAttemptsPerFlush: 6, maxDeliveryAttempts: 25),
-            batchSize: batchSize,
+            batchSize: 50,
             sleeper: ImmediateSleeper(),
             jitter: { 0.5 }
         )
 
         var rng = SplitMix64(seed: scenario.seed)
-        var population: [CohortKey: (total: Int, negative: Int)] = [:]
+        var population: [CohortKey: (total: Int, negative: Int, failed: Int)] = [:]
         let cohorts: [(key: CohortKey, negative: Double, failure: Double)] = [
             (scenario.baselineKey, scenario.baselineNegativeRate, scenario.baselineFailureRate),
             (scenario.candidateKey, scenario.candidateNegativeRate, scenario.candidateFailureRate),
         ]
+        let flushEvery = max(1, scenario.flushEvery)
+        var cancelled = false
 
-        for index in 0..<scenario.tracesPerCohort {
+        for index in 0..<max(0, scenario.tracesPerCohort) {
+            if Task.isCancelled { cancelled = true; break }
             for cohort in cohorts {
                 let failed = rng.nextUnit() < cohort.failure
                 let feedbackRoll = rng.nextUnit()
@@ -106,9 +124,10 @@ public enum ModelSwapReplay {
                     feedback = .unrated
                 }
                 let ttft = 200 + Int(rng.next() % 900)
-                var tally = population[cohort.key, default: (0, 0)]
-                tally.total += 1
-                if feedback == .negative { tally.negative += 1 }
+                var tally = population[cohort.key, default: (0, 0, 0)]
+                tally.total = tally.total.saturatingAdd(1)
+                if feedback == .negative { tally.negative = tally.negative.saturatingAdd(1) }
+                if failed { tally.failed = tally.failed.saturatingAdd(1) }
                 population[cohort.key] = tally
 
                 await pipeline.record(TraceRecord(
@@ -125,12 +144,13 @@ public enum ModelSwapReplay {
                     feedback: feedback
                 ))
             }
-            if index % batchSize == batchSize - 1 { _ = await pipeline.flush() }
+            if index % flushEvery == flushEvery - 1 { _ = await pipeline.flush() }
         }
 
         // Drain. Bounded so a scenario with a permanently unavailable sink still returns.
         var rounds = 0
-        while await pipeline.bufferedCount > 0, rounds < 1_000 {
+        while !cancelled, await pipeline.bufferedCount > 0, rounds < 1_000 {
+            if Task.isCancelled { cancelled = true; break }
             _ = await pipeline.flush()
             rounds += 1
         }
@@ -140,9 +160,11 @@ public enum ModelSwapReplay {
         let base = report.first { $0.key == scenario.baselineKey }
         let cand = report.first { $0.key == scenario.candidateKey }
 
-        var truth: [CohortKey: Double] = [:]
+        var trueNegative: [CohortKey: Double] = [:]
+        var trueFailure: [CohortKey: Double] = [:]
         for (key, tally) in population where tally.total > 0 {
-            truth[key] = Double(tally.negative) / Double(tally.total)
+            trueNegative[key] = Double(tally.negative) / Double(tally.total)
+            trueFailure[key] = Double(tally.failed) / Double(tally.total)
         }
         var naive: [CohortKey: Double] = [:]
         for key in [scenario.baselineKey, scenario.candidateKey] {
@@ -154,7 +176,8 @@ public enum ModelSwapReplay {
 
         return ModelSwapResult(
             scenario: scenario,
-            trueNegativeRate: truth,
+            trueNegativeRate: trueNegative,
+            trueFailureRate: trueFailure,
             naiveNegativeRate: naive,
             cohorts: report,
             negativeFeedbackVerdict: base.flatMap { b in
@@ -166,7 +189,8 @@ public enum ModelSwapReplay {
             pipeline: await pipeline.stats,
             ledger: await ledger.stats,
             storedTraces: await ledger.storedCount,
-            stillBuffered: await pipeline.bufferedCount
+            stillBuffered: await pipeline.bufferedCount,
+            cancelled: cancelled
         )
     }
 }

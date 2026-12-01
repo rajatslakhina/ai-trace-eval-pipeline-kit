@@ -5,9 +5,14 @@ public struct ProportionEstimate: Sendable, Equatable {
     /// Wilson score interval bounds, in `[0, 1]`.
     public let lower: Double
     public let upper: Double
-    /// Kish effective sample size, `(Σw)² / Σw²`. Equals the raw count when
-    /// every weight is equal, and shrinks as weights become uneven.
+    /// The sample size a simple random sample would need to be this precise:
+    /// `rate(1 − rate) / variance`, where `variance` is the estimator's
+    /// approximate variance (see `QualityEstimator.estimate`). The Wilson
+    /// interval is computed at this `n`. It equals the raw count when every
+    /// trace was kept, and is never larger than the estimated population size.
     public let effectiveSampleSize: Double
+    /// Estimated number of interactions the sample stands for, `Σw`.
+    public let estimatedPopulation: Double
     /// Traces that contributed (after dropping unusable weights).
     public let sampleCount: Int
 }
@@ -32,29 +37,59 @@ public enum QualityEstimator {
     /// The z for a two-sided 95% interval.
     public static let z95 = 1.959_963_984_540_054
 
-    /// Weighted proportion of hits with a Wilson score interval computed at
-    /// the Kish effective sample size.
+    /// Weighted proportion of hits, with a Wilson score interval whose width
+    /// comes from the estimator's actual variance.
     ///
-    /// Each sample is weighted by `1 / inclusionProbability` (a
-    /// Horvitz-Thompson-style ratio estimator), which undoes the tail
-    /// sampler's deliberate over-representation of failures and complaints.
-    /// Samples with a non-finite or non-positive weight are skipped. Returns
-    /// `nil` when nothing usable remains.
+    /// **Point estimate.** Each sample is weighted by `w = 1 / inclusionProbability`
+    /// and the rate is `Σ w·y / Σ w`: a Hájek estimator (the ratio form of
+    /// Horvitz–Thompson). This undoes the tail sampler's deliberate
+    /// over-representation of failures and complaints.
+    ///
+    /// **Variance.** The question a release gate asks is about the model, not
+    /// about this particular batch of users, so the variance has two parts:
+    ///
+    ///     Var ≈ r(1 − r) / N̂                         (which interactions happened: binomial)
+    ///         + Σ w(w − 1)(y − r)² / N̂²             (which of them were kept: Poisson sampling)
+    ///
+    /// with `N̂ = Σ w`. A trace kept with probability 1 (`w = 1`) adds nothing
+    /// to the second term, which is why tail sampling costs so little precision.
+    ///
+    /// *Rejected:* a Wilson interval at Kish's effective sample size
+    /// `(Σw)²/Σw²`. Kish assumes the weights are unrelated to the outcome;
+    /// here they are perfectly related (every thumbs-down has `w = 1`). Over
+    /// 300 simulated head + tail samples its intervals were about 2.6× wider
+    /// and covered the true rate 100% of the time, against 95% for this one.
+    /// A test pins that the Kish version fails the calibration check this one passes.
+    ///
+    /// Samples whose weight is not a finite number ≥ 1 (an inverse
+    /// probability) are skipped. Returns `nil` when nothing usable remains.
     public static func estimate(_ samples: [(weight: Double, hit: Bool)], z: Double = z95) -> ProportionEstimate? {
-        var sumW = 0.0, sumW2 = 0.0, hitW = 0.0
+        var sumW = 0.0, hitW = 0.0
         var used = 0
-        for sample in samples where sample.weight.isFinite && sample.weight > 0 {
+        for sample in samples where sample.weight.isFinite && sample.weight >= 1 {
             sumW += sample.weight
-            sumW2 += sample.weight * sample.weight
             if sample.hit { hitW += sample.weight }
             used = used.saturatingAdd(1)
         }
-        guard used > 0, sumW > 0, sumW.isFinite, sumW2 > 0, sumW2.isFinite else { return nil }
+        guard used > 0, sumW.isFinite, sumW >= 1 else { return nil }
         let rate = (hitW / sumW).clampedUnit
-        let nEff = (sumW * sumW) / sumW2
+
+        var samplingTerm = 0.0
+        for sample in samples where sample.weight.isFinite && sample.weight >= 1 {
+            let residual = (sample.hit ? 1.0 : 0.0) - rate
+            samplingTerm += sample.weight * (sample.weight - 1) * residual * residual
+        }
+        let binomial = rate * (1 - rate)
+        let variance = binomial / sumW + samplingTerm / (sumW * sumW)
+        // At rate 0 or 1 every residual is 0 and the variance is 0: fall back
+        // to N̂ so Wilson still returns a sensible one-sided interval.
+        let nEff: Double = (binomial > 0 && variance > 0) ? min(sumW, binomial / variance) : sumW
         guard nEff.isFinite, nEff > 0 else { return nil }
         let (lower, upper) = wilson(rate: rate, n: nEff, z: z)
-        return ProportionEstimate(rate: rate, lower: lower, upper: upper, effectiveSampleSize: nEff, sampleCount: used)
+        return ProportionEstimate(
+            rate: rate, lower: lower, upper: upper,
+            effectiveSampleSize: nEff, estimatedPopulation: sumW, sampleCount: used
+        )
     }
 
     /// Wilson score interval for proportion `rate` at (possibly fractional) sample size `n > 0`.
@@ -65,7 +100,11 @@ public enum QualityEstimator {
         let denominator = 1 + z2 / n
         let center = (p + z2 / (2 * n)) / denominator
         let half = z * ((p * (1 - p) / n + z2 / (4 * n * n)).squareRoot()) / denominator
-        return ((center - half).clampedUnit, (center + half).clampedUnit)
+        // At p = 0 (or 1) the bound is exactly 0 (or 1); pin it so floating
+        // point does not leave a spurious 1e-18.
+        let lower = p == 0 ? 0 : (center - half).clampedUnit
+        let upper = p == 1 ? 1 : (center + half).clampedUnit
+        return (lower, upper)
     }
 
     /// The same rate with every weight forced to 1: what you get if you read
@@ -112,7 +151,7 @@ public struct CohortQuality: Sendable, Equatable {
 
 /// When to call a difference real.
 public struct RegressionPolicy: Sendable, Equatable {
-    /// Both cohorts need at least this Kish effective sample size.
+    /// Both cohorts need at least this effective sample size (see `ProportionEstimate.effectiveSampleSize`).
     /// The interval width itself comes from the `z` the cohorts were built with.
     public let minEffectiveSamples: Double
 
@@ -151,10 +190,16 @@ public enum QualityReport {
 
     /// Compares a candidate cohort against a baseline on one metric.
     ///
-    /// Calls a regression only when the two Wilson intervals do not overlap.
-    /// That is stricter than a two-proportion test at the same z (it misses
-    /// some real but small shifts), which is the trade a release gate wants:
-    /// a false "regressed" blocks a rollout and erodes trust in the dashboard.
+    /// Calls a regression only when the two 95% Wilson intervals do not
+    /// overlap. That is stricter than a two-proportion test at the same z (it
+    /// misses some real but small shifts, and reports them as
+    /// `.noSignificantChange` rather than guessing), which is the trade a
+    /// release gate wants: a false "regressed" blocks a rollout and erodes
+    /// trust in the dashboard.
+    ///
+    /// The comparison is observational: if the two cohorts saw different
+    /// traffic (feature mix, user segment, time window), that difference is
+    /// read as a model effect. Use a randomized split for a causal answer.
     public static func compare(
         baseline: CohortQuality, candidate: CohortQuality,
         metric: QualityMetric, policy: RegressionPolicy = RegressionPolicy()

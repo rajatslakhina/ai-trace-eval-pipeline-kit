@@ -13,9 +13,9 @@ public enum ConsentState: String, Codable, Sendable, CaseIterable {
 /// This is deliberately a *second* line of defence. The first is structural:
 /// without `ConsentState.contentSharing` there is no free text on the wire at
 /// all. When content *is* shared, the scrubber replaces email addresses and
-/// long digit runs (phone, card, account and ID numbers) and truncates. It
-/// does not find names, street addresses or anything a regex cannot see, and
-/// the README says so.
+/// long digit runs (phone, card, account and ID numbers) and truncates at a
+/// word boundary. It does not find names, street addresses or anything a
+/// regex cannot see, and the README says so.
 public struct PIIScrubber: Sendable, Equatable {
     public static let emailPlaceholder = "[email]"
     public static let numberPlaceholder = "[number]"
@@ -31,26 +31,42 @@ public struct PIIScrubber: Sendable, Equatable {
         self.maxCharacters = max(0, maxCharacters)
     }
 
+    /// Compiled once. `NSRegularExpression` is immutable and documented as
+    /// safe to share across threads. `nil` only if a pattern failed to compile.
+    static let compiled: (email: NSRegularExpression, number: NSRegularExpression)? = {
+        guard
+            let email = try? NSRegularExpression(pattern: emailPattern, options: [.caseInsensitive]),
+            let number = try? NSRegularExpression(pattern: numberPattern)
+        else { return nil }
+        return (email, number)
+    }()
+
     /// Returns scrubbed text, or `nil` if the patterns could not be compiled.
     /// `nil` means "drop the content": the scrubber fails closed.
     public func scrub(_ text: String) -> String? {
-        guard
-            let email = try? NSRegularExpression(pattern: Self.emailPattern, options: [.caseInsensitive]),
-            let number = try? NSRegularExpression(pattern: Self.numberPattern)
-        else { return nil }
+        guard let compiled = Self.compiled else { return nil }
 
         // Bound the regex work, but scrub a margin past the cut so a number or
         // address straddling it is replaced whole before the final truncation
         // (otherwise its first few digits would survive the cut unscrubbed).
         var output = String(text.prefix(maxCharacters.saturatingAdd(Self.boundaryMargin)))
-        for (regex, placeholder) in [(email, Self.emailPlaceholder), (number, Self.numberPlaceholder)] {
+        for (regex, placeholder) in [(compiled.email, Self.emailPlaceholder), (compiled.number, Self.numberPlaceholder)] {
             let range = NSRange(output.startIndex..<output.endIndex, in: output)
             output = regex.stringByReplacingMatches(
                 in: output, options: [], range: range,
                 withTemplate: NSRegularExpression.escapedTemplate(for: placeholder)
             )
         }
-        return String(output.prefix(maxCharacters))
+        guard output.count > maxCharacters else { return output }
+        // The cut falls inside the text. If it falls inside a word, drop that
+        // word's fragment too: an address or number longer than the margin
+        // could otherwise leave its first characters behind unscrubbed.
+        var clipped = String(output.prefix(maxCharacters))
+        let next = output[output.index(output.startIndex, offsetBy: maxCharacters)]
+        if !next.isWhitespace {
+            while let last = clipped.last, !last.isWhitespace { clipped.removeLast() }
+        }
+        return clipped
     }
 
     static let boundaryMargin = 128

@@ -73,13 +73,37 @@ final class QualityEstimatorTests: XCTestCase {
         let samples = (0..<200).map { (weight: 3.0, hit: $0 < 50) }
         let estimate = try XCTUnwrap(QualityEstimator.estimate(samples))
         XCTAssertEqual(estimate.rate, 0.25, accuracy: 1e-12)
-        XCTAssertEqual(estimate.effectiveSampleSize, 200, accuracy: 1e-9)
+        XCTAssertEqual(estimate.effectiveSampleSize, 200, accuracy: 1e-9,
+                       "uniform 1-in-3 sampling of 600 is exactly as precise as a 200-trace random sample")
+        XCTAssertEqual(estimate.estimatedPopulation, 600, accuracy: 1e-9)
         XCTAssertEqual(estimate.sampleCount, 200)
+    }
+
+    /// Unequal weights pin the variance formula: an implementation returning
+    /// the raw count (or Kish's (Σw)²/Σw² = 2.396) fails this.
+    func testEffectiveSampleSizeFollowsTheTwoPartVariance() throws {
+        let estimate = try XCTUnwrap(QualityEstimator.estimate([
+            (weight: 1, hit: true), (weight: 1, hit: false), (weight: 10, hit: false), (weight: 10, hit: false),
+        ]))
+        XCTAssertEqual(estimate.rate, 1.0 / 22, accuracy: 1e-12)
+        XCTAssertEqual(estimate.estimatedPopulation, 22)
+        XCTAssertEqual(estimate.effectiveSampleSize, 15.831_775_700_934_58, accuracy: 1e-9)
+    }
+
+    func testAllTailSampleHasNoSamplingVarianceAndRateZeroStillGetsAnInterval() throws {
+        let tail = try XCTUnwrap(QualityEstimator.estimate((0..<100).map { (weight: 1.0, hit: $0 < 10) }))
+        XCTAssertEqual(tail.effectiveSampleSize, 100, accuracy: 1e-9)
+        let zero = try XCTUnwrap(QualityEstimator.estimate((0..<50).map { _ in (weight: 4.0, hit: false) }))
+        XCTAssertEqual(zero.rate, 0)
+        XCTAssertEqual(zero.lower, 0)
+        XCTAssertGreaterThan(zero.upper, 0, "zero observed hits is not proof of a zero rate")
     }
 
     func testUnusableWeightsAreSkippedAndEmptyInputGivesNil() throws {
         XCTAssertNil(QualityEstimator.estimate([]))
-        XCTAssertNil(QualityEstimator.estimate([(weight: 0, hit: true), (weight: -1, hit: true), (weight: .nan, hit: true)]))
+        XCTAssertNil(QualityEstimator.estimate([
+            (weight: 0, hit: true), (weight: -1, hit: true), (weight: .nan, hit: true), (weight: 0.5, hit: true),
+        ]), "a weight below 1 is not an inverse probability")
         let estimate = try XCTUnwrap(QualityEstimator.estimate([
             (weight: 1, hit: true), (weight: .infinity, hit: false), (weight: 1, hit: false),
         ]))
@@ -123,6 +147,59 @@ final class QualityEstimatorTests: XCTestCase {
         XCTAssertTrue(Self.coversTruth { kept in
             QualityReport.cohorts(from: kept).first?.negativeFeedback
         })
+    }
+
+    // MARK: Interval calibration
+
+    /// Repeats the head + tail design across many seeds and returns how often
+    /// the interval covered the generating rate, and its mean half-width.
+    static func calibration(
+        reps: Int = 300, n: Int = 4_000, p: Double = 0.05, headRate: Double = 0.1,
+        interval: ([(weight: Double, hit: Bool)]) -> (lower: Double, upper: Double)?
+    ) -> (coverage: Double, meanHalfWidth: Double) {
+        var covered = 0, widthSum = 0.0, counted = 0
+        for rep in 0..<reps {
+            var rng = SplitMix64(seed: UInt64(10_000 + rep))
+            var samples: [(weight: Double, hit: Bool)] = []
+            for i in 0..<n {
+                let hit = rng.nextUnit() < p
+                if hit {
+                    samples.append((1, true)) // tail rule: always kept
+                } else if StableHash.unitInterval("cal-\(rep)-\(i)") < headRate {
+                    samples.append((1 / headRate, false))
+                }
+            }
+            guard let bounds = interval(samples) else { continue }
+            counted += 1
+            if bounds.lower <= p && p <= bounds.upper { covered += 1 }
+            widthSum += (bounds.upper - bounds.lower) / 2
+        }
+        guard counted > 0 else { return (0, .infinity) }
+        return (Double(covered) / Double(counted), widthSum / Double(counted))
+    }
+
+    func testIntervalsAreCalibratedNearTheirNominal95Percent() {
+        let result = Self.calibration { samples in
+            QualityEstimator.estimate(samples).map { ($0.lower, $0.upper) }
+        }
+        XCTAssertGreaterThan(result.coverage, 0.92)
+        XCTAssertLessThan(result.coverage, 0.98)
+    }
+
+    /// The same check, pointed at the rejected design (Wilson at Kish's
+    /// effective n): it over-covers because its intervals are far too wide.
+    func testCalibrationCheckRejectsKishIntervals() {
+        let kish = Self.calibration { samples in
+            let sumW = samples.reduce(0) { $0 + $1.weight }
+            let sumW2 = samples.reduce(0) { $0 + $1.weight * $1.weight }
+            let rate = samples.reduce(0) { $0 + ($1.hit ? $1.weight : 0) } / sumW
+            return QualityEstimator.wilson(rate: rate, n: sumW * sumW / sumW2)
+        }
+        let ours = Self.calibration { samples in
+            QualityEstimator.estimate(samples).map { ($0.lower, $0.upper) }
+        }
+        XCTAssertGreaterThan(kish.coverage, 0.99)
+        XCTAssertGreaterThan(kish.meanHalfWidth, 1.8 * ours.meanHalfWidth)
     }
 
     func testUnweightedEstimateOfTheSameSampleMissesTheTrueRate() {
@@ -184,14 +261,18 @@ final class ModelSwapReplayTests: XCTestCase {
         guard case .regressed = try XCTUnwrap(result.negativeFeedbackVerdict) else {
             return XCTFail("4% → 7% at 20k per cohort should be flagged, got \(String(describing: result.negativeFeedbackVerdict))")
         }
+        // The failure rate really did rise (1.0% → 1.2%), but at this volume the
+        // gate cannot separate that from noise, and it says so instead of guessing.
         guard case .noSignificantChange = try XCTUnwrap(result.failureVerdict) else {
-            return XCTFail("1.0% → 1.2% failure should not be flagged, got \(String(describing: result.failureVerdict))")
+            return XCTFail("a 0.2-point failure-rate rise is below this sample's resolution; got \(String(describing: result.failureVerdict))")
         }
+        XCTAssertFalse(result.cancelled)
         // Faults fired, and idempotency absorbed them.
         XCTAssertGreaterThan(result.ledger.lostAcks, 0)
         XCTAssertGreaterThan(result.ledger.unavailableFailures, 0)
         XCTAssertGreaterThan(result.pipeline.acknowledgedDuplicates, 0)
         XCTAssertEqual(result.stillBuffered, 0)
+        XCTAssertEqual(result.pipeline.lostAfterSampling, 0, "no losses, so the estimate below can be trusted")
         // Each stored trace was settled exactly once on the client: either its
         // first ack arrived (delivered) or a resend was told "duplicate".
         XCTAssertEqual(result.pipeline.droppedUndeliverable, 0)
@@ -216,6 +297,49 @@ final class ModelSwapReplayTests: XCTestCase {
         let result = await ModelSwapReplay.run(scenario)
         if case .regressed = try XCTUnwrap(result.negativeFeedbackVerdict) { XCTFail("false alarm on negative feedback") }
         if case .regressed = try XCTUnwrap(result.failureVerdict) { XCTFail("false alarm on failures") }
+    }
+
+    func testCancellationStopsTheReplayAndIsReported() async {
+        let task = Task { await ModelSwapReplay.run(ModelSwapScenario()) }
+        task.cancel()
+        let result = await task.value
+        XCTAssertTrue(result.cancelled)
+        XCTAssertLessThan(result.pipeline.recorded, 40_000)
+    }
+
+    func testScenarioFieldsAreClampedOnAssignmentSoRunCannotTrap() async {
+        var scenario = ModelSwapScenario()
+        scenario.tracesPerCohort = -1
+        scenario.headRate = .nan
+        scenario.candidateNegativeRate = 7
+        scenario.flushEvery = 0
+        XCTAssertEqual(scenario.tracesPerCohort, 0)
+        XCTAssertEqual(scenario.headRate, 0)
+        XCTAssertEqual(scenario.candidateNegativeRate, 1)
+        XCTAssertEqual(scenario.flushEvery, 1)
+        let result = await ModelSwapReplay.run(scenario)
+        XCTAssertEqual(result.pipeline.recorded, 0)
+        XCTAssertNil(result.negativeFeedbackVerdict)
+    }
+
+    /// Tight buffer, rare flushes: head samples are evicted, the counter says
+    /// so, and the estimate drifts upward, which is why the README tells you
+    /// to watch the loss counters before trusting a number.
+    func testBufferPressureIsCountedAndBiasesTheEstimateUpward() async throws {
+        var scenario = ModelSwapScenario()
+        scenario.faults = .reliable
+        scenario.limits = BufferLimits(maxCount: 150, maxBytes: 50_000_000)
+        scenario.flushEvery = 2_000
+        let result = await ModelSwapReplay.run(scenario)
+        XCTAssertGreaterThan(result.pipeline.evicted, 0)
+        XCTAssertGreaterThan(result.pipeline.rejectedAtAdmissionTotal, 0)
+        XCTAssertEqual(result.pipeline.lostAfterSampling,
+                       result.pipeline.evicted + result.pipeline.rejectedAtAdmissionTotal)
+        let key = scenario.baselineKey
+        let truth = try XCTUnwrap(result.trueNegativeRate[key])
+        let estimate = try XCTUnwrap(result.cohorts.first { $0.key == key }?.negativeFeedback)
+        XCTAssertGreaterThan(estimate.lower, truth, "losing head samples inflates the rate")
+        assertConservation(result.pipeline, buffered: result.stillBuffered)
     }
 
     func testReplayIsDeterministicForASeed() async {

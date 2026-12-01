@@ -6,6 +6,10 @@ on:
     tags: ['v*']
   pull_request:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   macos-build-and-test:
     name: swift build + swift test (macOS, warnings as errors)
@@ -14,7 +18,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Toolchain
-        run: swift --version
+        run: |
+          xcodebuild -version
+          swift --version
       - name: Clean build, warnings as errors
         run: |
           rm -rf .build
@@ -28,6 +34,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - name: Toolchain
+        run: xcodebuild -version
       - name: Build the library for iOS Simulator
         run: |
           xcodebuild build \

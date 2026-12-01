@@ -84,6 +84,19 @@ final class TraceBufferTests: XCTestCase {
         XCTAssertEqual(buffer.stripContent { _ in 1 }, 0) // nothing left to strip
     }
 
+    /// A hostile `resize` cannot grow a trace past its old size, so the byte
+    /// cap still holds and the next admission cannot overflow.
+    func testStripContentCannotGrowBytesOrBreakTheCap() {
+        var buffer = TraceBuffer(limits: BufferLimits(maxCount: 10, maxBytes: 100))
+        var upload = makeUpload("a")
+        upload.content = TraceContent(prompt: "p", response: "r")
+        _ = buffer.admit(upload, bytes: 80, priority: .head)
+        buffer.stripContent { _ in .max }
+        XCTAssertEqual(buffer.totalBytes, 80)
+        XCTAssertEqual(try buffer.admit(makeUpload("b"), bytes: 40, priority: .head).get(), ["a"])
+        XCTAssertLessThanOrEqual(buffer.totalBytes, 100)
+    }
+
     // MARK: Eviction invariant, checked against the real order and a broken one
 
     /// Fills a buffer with a mix of head and tail traces, then admits tail

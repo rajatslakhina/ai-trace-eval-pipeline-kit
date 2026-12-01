@@ -130,8 +130,12 @@ final class TracePipelineTests: XCTestCase {
         let silent = ScriptedSink(Array(repeating: .receipt(IngestReceipt()), count: 20))
         let p = pipeline(silent, retry: RetryPolicy(maxAttemptsPerFlush: 1, maxDeliveryAttempts: 3))
         await p.record(makeRecord(id: "ghost"))
-        // Three flushes each offer it once; the fourth sweeps it as undeliverable.
-        for _ in 0..<4 { _ = await p.flush() }
+        // Each flush offers it once. The third lease is its third delivery
+        // attempt; when that flush releases it, the same flush's next sweep
+        // drops it as undeliverable.
+        for _ in 0..<2 { _ = await p.flush() }
+        do { let actual = await p.stats.droppedUndeliverable; XCTAssertEqual(actual, 0, "two attempts are not enough") }
+        _ = await p.flush()
         let stats = await p.stats
         XCTAssertEqual(stats.droppedUndeliverable, 1)
         do { let actual = await silent.batches.count; XCTAssertEqual(actual, 3) }
@@ -177,6 +181,32 @@ final class TracePipelineTests: XCTestCase {
         let stats = await p.stats
         XCTAssertEqual(stats.rejectedAtAdmission, [.fullOfHigherPriority: 1, .duplicateID: 1])
         assertConservation(stats, buffered: await p.bufferedCount)
+    }
+
+    /// A snapshot is untrusted input: it goes back through the wire boundary.
+    func testRestoreRevalidatesSnapshotTraces() async {
+        var prose = makeUpload("ok-1", reason: .failure, probability: 1)
+        prose.feature = "user typed this"
+        prose.content = TraceContent(prompt: "mail ann@example.com", response: "r")
+        let badID = UploadTrace(
+            id: "not an id", feature: "f", modelID: "m", promptVersion: "v", outcome: .failure, errorCode: nil,
+            ttftMilliseconds: 0, totalMilliseconds: 0, inputTokens: 0, outputTokens: 0, toolCallCount: 0,
+            feedback: .unrated, recordedAt: Date(timeIntervalSince1970: 0), samplingReason: .failure,
+            inclusionProbability: 1, content: nil
+        )
+        var badWeight = makeUpload("ok-2")
+        badWeight.inclusionProbability = 0
+        var future = makeUpload("ok-3", reason: .failure, probability: 1)
+        future.schemaVersion = 99
+
+        let p = pipeline(ScriptedSink(), consent: .contentSharing, restoring: [prose, badID, badWeight, future])
+        let snapshot = await p.pendingSnapshot()
+        XCTAssertEqual(snapshot.map(\.id), ["ok-1"])
+        XCTAssertEqual(snapshot.first?.feature, Identifier.invalid)
+        XCTAssertEqual(snapshot.first?.content?.prompt, "mail [email]", "content is re-scrubbed on restore")
+        let stats = await p.stats
+        XCTAssertEqual(stats.restored, 1)
+        XCTAssertEqual(stats.rejectedOnRestore, 3)
     }
 
     func testSnapshotRoundTripsThroughAFileAndRestoreHonoursConsentAndLimits() async throws {

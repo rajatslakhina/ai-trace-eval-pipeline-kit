@@ -18,10 +18,20 @@ final class PIIScrubberTests: XCTestCase {
         XCTAssertEqual(PIIScrubber().scrub(text), text)
     }
 
-    func testTruncatesToMaxCharacters() throws {
-        let scrubbed = try XCTUnwrap(PIIScrubber(maxCharacters: 10).scrub(String(repeating: "x", count: 50)))
-        XCTAssertEqual(scrubbed.count, 10)
+    func testTruncatesToMaxCharactersAtAWordBoundary() throws {
+        XCTAssertEqual(PIIScrubber(maxCharacters: 10).scrub("aaaa bbbb cccc dddd"), "aaaa bbbb ")
+        XCTAssertEqual(PIIScrubber(maxCharacters: 7).scrub("aaaa bbbb cccc"), "aaaa ", "a cut inside a word drops the fragment")
+        XCTAssertEqual(PIIScrubber(maxCharacters: 50).scrub("short"), "short")
         XCTAssertEqual(PIIScrubber(maxCharacters: -3).scrub("abc"), "")
+    }
+
+    /// An address whose "@" lies beyond the scanned margin is never matched
+    /// by the email pattern, so only the word-boundary cut keeps its opening
+    /// characters off the wire.
+    func testOverlongAddressStraddlingTheCutLeavesNoFragment() throws {
+        let local = String(repeating: "q", count: 300)
+        let scrubbed = try XCTUnwrap(PIIScrubber(maxCharacters: 10).scrub("hi " + local + "@example.com"))
+        XCTAssertEqual(scrubbed, "hi ")
     }
 
     /// A number straddling the cut must not leave its leading digits behind.
