@@ -1,0 +1,99 @@
+import Foundation
+
+/// What the user agreed to share.
+public enum ConsentState: String, Codable, Sendable, CaseIterable {
+    /// Typed metadata only (model, latency, tokens, outcome, feedback). The default.
+    case metadataOnly
+    /// Metadata plus scrubbed prompt and response text.
+    case contentSharing
+}
+
+/// Best-effort removal of obvious personal data from free text.
+///
+/// This is deliberately a *second* line of defence. The first is structural:
+/// without `ConsentState.contentSharing` there is no free text on the wire at
+/// all. When content *is* shared, the scrubber replaces email addresses and
+/// long digit runs (phone, card, account and ID numbers) and truncates. It
+/// does not find names, street addresses or anything a regex cannot see, and
+/// the README says so.
+public struct PIIScrubber: Sendable, Equatable {
+    public static let emailPlaceholder = "[email]"
+    public static let numberPlaceholder = "[number]"
+
+    static let emailPattern = #"[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}"#
+    /// Eight or more characters of digits and common separators that start and
+    /// end on a digit. Over-redacts dates like 2026-12-01 on purpose.
+    static let numberPattern = #"\+?\d[\d \-().]{6,}\d"#
+
+    public let maxCharacters: Int
+
+    public init(maxCharacters: Int = 2_000) {
+        self.maxCharacters = max(0, maxCharacters)
+    }
+
+    /// Returns scrubbed text, or `nil` if the patterns could not be compiled.
+    /// `nil` means "drop the content": the scrubber fails closed.
+    public func scrub(_ text: String) -> String? {
+        guard
+            let email = try? NSRegularExpression(pattern: Self.emailPattern, options: [.caseInsensitive]),
+            let number = try? NSRegularExpression(pattern: Self.numberPattern)
+        else { return nil }
+
+        // Bound the regex work, but scrub a margin past the cut so a number or
+        // address straddling it is replaced whole before the final truncation
+        // (otherwise its first few digits would survive the cut unscrubbed).
+        var output = String(text.prefix(maxCharacters.saturatingAdd(Self.boundaryMargin)))
+        for (regex, placeholder) in [(email, Self.emailPlaceholder), (number, Self.numberPlaceholder)] {
+            let range = NSRange(output.startIndex..<output.endIndex, in: output)
+            output = regex.stringByReplacingMatches(
+                in: output, options: [], range: range,
+                withTemplate: NSRegularExpression.escapedTemplate(for: placeholder)
+            )
+        }
+        return String(output.prefix(maxCharacters))
+    }
+
+    static let boundaryMargin = 128
+}
+
+/// Turns an on-device `TraceRecord` into the wire `UploadTrace`.
+public struct RedactionPolicy: Sendable, Equatable {
+    public let scrubber: PIIScrubber
+
+    public init(scrubber: PIIScrubber = PIIScrubber()) {
+        self.scrubber = scrubber
+    }
+
+    public func makeUpload(
+        _ record: TraceRecord,
+        reason: SamplingReason,
+        inclusionProbability: Double,
+        consent: ConsentState
+    ) -> UploadTrace {
+        UploadTrace(
+            id: record.id,
+            feature: Identifier.sanitize(record.feature),
+            modelID: Identifier.sanitize(record.modelID),
+            promptVersion: Identifier.sanitize(record.promptVersion),
+            outcome: record.outcome,
+            errorCode: record.errorCode.map(Identifier.sanitize),
+            ttftMilliseconds: record.ttftMilliseconds,
+            totalMilliseconds: record.totalMilliseconds,
+            inputTokens: record.inputTokens,
+            outputTokens: record.outputTokens,
+            toolCallCount: record.toolCallCount,
+            feedback: record.feedback,
+            recordedAt: record.recordedAt,
+            samplingReason: reason,
+            inclusionProbability: inclusionProbability,
+            content: content(record.content, consent: consent)
+        )
+    }
+
+    func content(_ content: TraceContent?, consent: ConsentState) -> TraceContent? {
+        guard consent == .contentSharing, let content else { return nil }
+        guard let prompt = scrubber.scrub(content.prompt),
+              let response = scrubber.scrub(content.response) else { return nil }
+        return TraceContent(prompt: prompt, response: response)
+    }
+}

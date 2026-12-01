@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+jobs:
+  macos-build-and-test:
+    name: swift build + swift test (macOS, warnings as errors)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: swift --version
+      - name: Clean build, warnings as errors
+        run: |
+          rm -rf .build
+          swift build -Xswiftc -warnings-as-errors
+      - name: Tests
+        run: swift test -Xswiftc -warnings-as-errors
+
+  ios-simulator-build:
+    name: xcodebuild (iOS Simulator, warnings as errors)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the library for iOS Simulator
+        run: |
+          xcodebuild build \
+            -scheme AITrace \
+            -destination 'generic/platform=iOS Simulator' \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=YES

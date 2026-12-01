@@ -1,0 +1,102 @@
+import XCTest
+@testable import AITrace
+
+final class PIIScrubberTests: XCTestCase {
+    func testReplacesEmailsAndLongDigitRuns() throws {
+        let scrubbed = try XCTUnwrap(PIIScrubber().scrub(
+            "Mail Bob.Smith+x@Example.co.uk or call +1 (415) 555-0100; card 4111 1111 1111 1111."
+        ))
+        XCTAssertFalse(scrubbed.contains("Example.co.uk"))
+        XCTAssertFalse(scrubbed.contains("555-0100"))
+        XCTAssertFalse(scrubbed.contains("4111"))
+        XCTAssertTrue(scrubbed.contains(PIIScrubber.emailPlaceholder))
+        XCTAssertTrue(scrubbed.contains(PIIScrubber.numberPlaceholder))
+    }
+
+    func testLeavesShortNumbersAndOrdinaryProseAlone() throws {
+        let text = "Summarize the 3 points from chapter 12 in 200 words."
+        XCTAssertEqual(PIIScrubber().scrub(text), text)
+    }
+
+    func testTruncatesToMaxCharacters() throws {
+        let scrubbed = try XCTUnwrap(PIIScrubber(maxCharacters: 10).scrub(String(repeating: "x", count: 50)))
+        XCTAssertEqual(scrubbed.count, 10)
+        XCTAssertEqual(PIIScrubber(maxCharacters: -3).scrub("abc"), "")
+    }
+
+    /// A number straddling the cut must not leave its leading digits behind.
+    /// Truncating before scrubbing (the obvious implementation) fails this.
+    func testNumberStraddlingTheTruncationPointIsNotPartiallyLeaked() throws {
+        let text = String(repeating: "a", count: 16) + "4111111111111111"
+        let scrubbed = try XCTUnwrap(PIIScrubber(maxCharacters: 20).scrub(text))
+        XCTAssertFalse(scrubbed.contains("4111"), scrubbed)
+
+        // The naive order, for contrast: truncate, then scrub.
+        let naive = try XCTUnwrap(PIIScrubber(maxCharacters: 1_000).scrub(String(text.prefix(20))))
+        XCTAssertTrue(naive.contains("4111"), "the contrast case should leak, or this test proves nothing")
+    }
+}
+
+final class RedactionPolicyTests: XCTestCase {
+    let secret = TraceContent(prompt: "My SSN-like id is 123-45-6789, email ann@example.com", response: "Noted, Ann.")
+
+    func testMetadataOnlyConsentNeverPutsTextOnTheWire() {
+        let upload = RedactionPolicy().makeUpload(
+            makeRecord(content: secret), reason: .head, inclusionProbability: 0.1, consent: .metadataOnly
+        )
+        XCTAssertNil(upload.content)
+    }
+
+    func testContentSharingSendsScrubbedText() throws {
+        let upload = RedactionPolicy().makeUpload(
+            makeRecord(content: secret), reason: .negativeFeedback, inclusionProbability: 1, consent: .contentSharing
+        )
+        let content = try XCTUnwrap(upload.content)
+        XCTAssertFalse(content.prompt.contains("123-45-6789"))
+        XCTAssertFalse(content.prompt.contains("ann@example.com"))
+        XCTAssertEqual(content.response, "Noted, Ann.") // names are not detected: a documented limit
+    }
+
+    func testFreeTextInIdentifierFieldsIsReplacedWholesale() {
+        var record = makeRecord(feature: "user typed: call me at 555 0100 0000")
+        record.errorCode = "timeout while sending bob@example.com"
+        let upload = RedactionPolicy().makeUpload(record, reason: .head, inclusionProbability: 0.1, consent: .metadataOnly)
+        XCTAssertEqual(upload.feature, Identifier.invalid)
+        XCTAssertEqual(upload.errorCode, Identifier.invalid)
+        XCTAssertEqual(upload.modelID, "claude-opus-5-5")
+    }
+
+    /// The privacy property, written as a checker that can be pointed at any
+    /// implementation: without content consent there is no content on the
+    /// wire, and prose put into identifier fields does not survive.
+    static func violations(_ make: (TraceRecord, ConsentState) -> UploadTrace) -> [String] {
+        var record = makeRecord(content: TraceContent(prompt: "free text", response: "free text"), feature: "free text")
+        record.errorCode = "free text"
+        let upload = make(record, .metadataOnly)
+        var found: [String] = []
+        if upload.content != nil { found.append("content") }
+        if upload.feature.contains(" ") { found.append("feature") }
+        if upload.errorCode?.contains(" ") == true { found.append("errorCode") }
+        return found
+    }
+
+    func testPrivacyCheckerPassesTheRealPolicy() {
+        let policy = RedactionPolicy()
+        XCTAssertEqual(Self.violations {
+            policy.makeUpload($0, reason: .head, inclusionProbability: 0.1, consent: $1)
+        }, [])
+    }
+
+    func testPrivacyCheckerCatchesAPolicyThatIgnoresConsentOrSkipsSanitising() {
+        let leaky: (TraceRecord, ConsentState) -> UploadTrace = { record, _ in
+            UploadTrace(
+                id: record.id, feature: record.feature, modelID: record.modelID,
+                promptVersion: record.promptVersion, outcome: record.outcome, errorCode: record.errorCode,
+                ttftMilliseconds: 0, totalMilliseconds: 0, inputTokens: 0, outputTokens: 0, toolCallCount: 0,
+                feedback: record.feedback, recordedAt: record.recordedAt, samplingReason: .head,
+                inclusionProbability: 0.1, content: record.content
+            )
+        }
+        XCTAssertEqual(Set(Self.violations(leaky)), ["content", "feature", "errorCode"])
+    }
+}
