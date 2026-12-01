@@ -295,8 +295,14 @@ final class ModelSwapReplayTests: XCTestCase {
         scenario.candidateNegativeRate = scenario.baselineNegativeRate
         scenario.candidateFailureRate = scenario.baselineFailureRate
         let result = await ModelSwapReplay.run(scenario)
-        if case .regressed = try XCTUnwrap(result.negativeFeedbackVerdict) { XCTFail("false alarm on negative feedback") }
-        if case .regressed = try XCTUnwrap(result.failureVerdict) { XCTFail("false alarm on failures") }
+        // Exactly "no significant change": a spurious .improved is a false alarm
+        // too, and .insufficientData would mean the gate never looked.
+        guard case .noSignificantChange = try XCTUnwrap(result.negativeFeedbackVerdict) else {
+            return XCTFail("false alarm on negative feedback: \(String(describing: result.negativeFeedbackVerdict))")
+        }
+        guard case .noSignificantChange = try XCTUnwrap(result.failureVerdict) else {
+            return XCTFail("false alarm on failures: \(String(describing: result.failureVerdict))")
+        }
     }
 
     func testCancellationStopsTheReplayAndIsReported() async {
@@ -340,6 +346,23 @@ final class ModelSwapReplayTests: XCTestCase {
         let estimate = try XCTUnwrap(result.cohorts.first { $0.key == key }?.negativeFeedback)
         XCTAssertGreaterThan(estimate.lower, truth, "losing head samples inflates the rate")
         assertConservation(result.pipeline, buffered: result.stillBuffered)
+    }
+
+    func testIdenticalCohortsAreNotComparedWithThemselves() async {
+        var scenario = ModelSwapScenario()
+        scenario.candidateModel = scenario.baselineModel
+        let result = await ModelSwapReplay.run(scenario)
+        XCTAssertEqual(result.pipeline.recorded, 0)
+        XCTAssertNil(result.negativeFeedbackVerdict)
+        XCTAssertNil(result.failureVerdict)
+    }
+
+    func testFaultProbabilitiesAreClampedOnAssignment() {
+        var faults = FaultPlan()
+        faults.lostAckProbability = 7
+        faults.unavailableProbability = .nan
+        XCTAssertEqual(faults.lostAckProbability, 1)
+        XCTAssertEqual(faults.unavailableProbability, 0)
     }
 
     func testReplayIsDeterministicForASeed() async {

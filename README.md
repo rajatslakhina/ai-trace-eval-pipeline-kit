@@ -25,7 +25,7 @@ Here is the bundled replay: 20,000 interactions per model, 10% head sampling, an
 
 Read naively, the dashboard says more than a quarter of your baseline's answers get a thumbs-down. The weighted estimate covers the true rate for both models, and the release gate flags the candidate as a regression because the two intervals do not overlap.
 
-The failure rate was configured to rise too, from 1.0% to 1.2% (0.995% → 1.09% in this run's population). At this volume the gate cannot separate a 0.1-point change from noise. It reports *no significant change* instead of guessing, and a separate test with no real change checks that it does not raise false alarms.
+The failure rate was configured to rise too, from 1.0% to 1.2% (0.995% → 1.09% in this run's population). At this volume the gate cannot separate a 0.1-point change from noise. It reports *no significant change* instead of guessing, and a separate test with no real change requires both verdicts to be exactly *no significant change*, so it does not raise false alarms in either direction.
 
 Behind those numbers, 40,000 interactions became 6,389 kept traces. They were sent in 491 batches through 44 outages and 47 lost acknowledgements, and every kept trace was stored exactly once. When an acknowledgement was lost, the pipeline re-sent the batch and the ledger answered "duplicate" instead of storing it twice; 643 traces were settled that way. Nothing was lost after sampling (`PipelineStats.lostAfterSampling == 0`), which is the condition for trusting the estimate. See [the limits](#honest-limits) for what happens when it isn't zero.
 
@@ -140,12 +140,12 @@ let cohorts = QualityReport.cohorts(from: await sink.traces)
 Add the package:
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/ai-trace-eval-pipeline-kit.git", from: "1.0.2")
+.package(url: "https://github.com/rajatslakhina/ai-trace-eval-pipeline-kit.git", from: "1.0.3")
 ```
 
 ## Tests
 
-78 XCTest cases in `Tests/AITraceTests`. The ones worth reading are those that would **fail against a plausible broken implementation**:
+80 XCTest cases in `Tests/AITraceTests`. The ones worth reading are those that would **fail against a plausible broken implementation**:
 
 * `testIntervalsAreCalibratedNearTheirNominal95Percent` and `testCalibrationCheckRejectsKishIntervals`: 300 simulated head + tail samples. The real intervals must cover the true rate 92–98% of the time. The rejected Kish design must over-cover and be much wider.
 * `testEffectiveSampleSizeFollowsTheTwoPartVariance`: unequal weights pin the variance formula. A raw count or Kish's formula fails it.
@@ -161,7 +161,7 @@ Add the package:
 
 ## Verification
 
-* Locally on Xcode 27.2 / Swift 6.4.2 (macOS): `rm -rf .build && swift build -Xswiftc -warnings-as-errors` builds clean with zero warnings, and `swift test -Xswiftc -warnings-as-errors` runs 78 tests with 0 failures.
+* Locally on Xcode 27.2 / Swift 6.4.2 (macOS): `rm -rf .build && swift build -Xswiftc -warnings-as-errors` builds clean with zero warnings, and `swift test -Xswiftc -warnings-as-errors` runs 80 tests with 0 failures.
 * CI ([Actions](https://github.com/rajatslakhina/ai-trace-eval-pipeline-kit/actions/workflows/ci.yml)) runs the same two commands on GitHub's `macos-15` runner with its default Xcode (the job prints the version), plus an `xcodebuild` of the library for the generic iOS Simulator destination, all with warnings as errors.
 * The [demo app](https://github.com/rajatslakhina/ai-trace-eval-pipeline-kit-demo-app) resolves this package from GitHub and was run on an iOS Simulator. Its README has the details and screenshots.
 

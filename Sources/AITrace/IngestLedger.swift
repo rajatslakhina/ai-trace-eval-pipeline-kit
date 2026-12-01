@@ -1,10 +1,12 @@
 /// Deterministic fault injection for `InMemoryIngestLedger`.
 public struct FaultPlan: Sendable, Equatable {
-    /// Probability that a batch fails *before* anything is stored (server unavailable).
-    public var unavailableProbability: Double
+    /// Probability that a batch fails *before* anything is stored (server
+    /// unavailable). Clamped to `[0, 1]` on assignment; NaN becomes 0.
+    public var unavailableProbability: Double { didSet { unavailableProbability = unavailableProbability.clampedUnit } }
     /// Probability that a batch is stored but the acknowledgement is lost, so
     /// the client sees a transient error and resends traces the server already has.
-    public var lostAckProbability: Double
+    /// Clamped to `[0, 1]` on assignment; NaN becomes 0.
+    public var lostAckProbability: Double { didSet { lostAckProbability = lostAckProbability.clampedUnit } }
     public var seed: UInt64
 
     public init(unavailableProbability: Double = 0, lostAckProbability: Double = 0, seed: UInt64 = 1) {

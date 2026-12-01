@@ -6,12 +6,14 @@
 /// Every numeric field is clamped to a valid range both in `init` and on
 /// assignment, so a scenario can never make `run` trap.
 public struct ModelSwapScenario: Sendable, Equatable {
-    /// Model and prompt ids must be valid, distinct `Identifier`s. Each trace
-    /// id is built from the model id, so a model id with a disallowed
-    /// character (or long enough to push the trace id past 64 characters)
-    /// makes every record fail with `.invalidID`, and identical baseline and
-    /// candidate ids collide as `.duplicateID`. Either way nothing reaches
-    /// the ledger and the verdicts come back `nil` or `.insufficientData`.
+    /// Model and prompt ids must be valid, distinct `Identifier`s.
+    /// * Each trace id is built from the model id, so a model id with a
+    ///   disallowed character (or long enough to push the trace id past 64
+    ///   characters) makes every record fail with `.invalidID`: nothing
+    ///   reaches the ledger and the verdicts come back `nil`.
+    /// * If the baseline and candidate cohorts are identical, comparing them
+    ///   would be meaningless, so `run` records nothing and returns `nil`
+    ///   verdicts.
     public var baselineModel: String
     public var candidateModel: String
     public var promptVersion: String
@@ -113,8 +115,10 @@ public enum ModelSwapReplay {
         ]
         let flushEvery = max(1, scenario.flushEvery)
         var cancelled = false
+        // Two names for one cohort would compare a cohort with itself.
+        let traces = scenario.baselineKey == scenario.candidateKey ? 0 : max(0, scenario.tracesPerCohort)
 
-        for index in 0..<max(0, scenario.tracesPerCohort) {
+        for index in 0..<traces {
             if Task.isCancelled { cancelled = true; break }
             for cohort in cohorts {
                 let failed = rng.nextUnit() < cohort.failure
