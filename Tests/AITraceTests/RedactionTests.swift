@@ -114,6 +114,21 @@ final class RedactionPolicyTests: XCTestCase {
         XCTAssertEqual(upload.id, Identifier.invalid)
     }
 
+    /// A bare number passes the character whitelist, so labels get the
+    /// stricter check; model ids (which carry version dates) and UUID ids do not.
+    func testLabelsRefuseLongNumbersWhileModelIdsAndUUIDsKeepTheirDigits() {
+        var record = makeRecord(id: "4F1C2E0A-7B7D-4C55-9C1E-2B9D2D0F6A11", model: "claude-sonnet-4-5-20250929",
+                                feature: "07700-900123")
+        record.errorCode = "4111-1111-1111-1111"
+        let upload = RedactionPolicy().makeUpload(record, reason: .head, inclusionProbability: 0.1, consent: .metadataOnly)
+        XCTAssertEqual(upload.feature, Identifier.invalid)
+        XCTAssertEqual(upload.errorCode, Identifier.invalid)
+        XCTAssertEqual(upload.modelID, "claude-sonnet-4-5-20250929")
+        XCTAssertEqual(upload.id, "4F1C2E0A-7B7D-4C55-9C1E-2B9D2D0F6A11")
+        XCTAssertEqual(Identifier.sanitizeLabel("http_503"), "http_503")
+        XCTAssertEqual(Identifier.sanitizeLabel("Sam.Rivera"), "Sam.Rivera", "a single word still passes: a documented limit")
+    }
+
     func testFreeTextInIdentifierFieldsIsReplacedWholesale() {
         var record = makeRecord(feature: "user typed: call me at 555 0100 0000")
         record.errorCode = "timeout while sending bob@example.com"

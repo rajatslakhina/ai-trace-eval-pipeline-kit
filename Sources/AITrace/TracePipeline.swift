@@ -186,9 +186,13 @@ public actor TracePipeline {
     }
 
     /// Changes consent for future traces. Revoking content sharing also strips
-    /// text from every trace still on the device, including any batch that is
-    /// mid-retry (its payload is rebuilt from the buffer before each attempt,
-    /// so the next attempt goes out without text).
+    /// text from every trace in the in-memory buffer, including any batch that
+    /// is mid-retry (its payload is rebuilt from the buffer before each
+    /// attempt, so the next attempt goes out without text).
+    ///
+    /// It does not touch a snapshot already saved to disk: until the app saves
+    /// again, the last `FileSnapshotStore` file keeps the text. Use
+    /// `revokeContentSharing(persistingTo:)` to revoke and re-save in one step.
     ///
     /// It cannot recall text the server already committed. That includes a
     /// batch whose acknowledgement was lost: the server kept the first copy,
@@ -200,6 +204,14 @@ public actor TracePipeline {
         let encoder = self.encoder
         let stripped = buffer.stripContent { Self.encodedSize($0, encoder: encoder) }
         stats.bump(\.contentStripped, by: stripped)
+    }
+
+    /// Revokes content sharing and immediately overwrites the saved snapshot
+    /// with the stripped buffer, so no consented text stays on disk either.
+    /// If the save throws, consent is still revoked in memory; delete the file.
+    public func revokeContentSharing(persistingTo store: any SnapshotStore) throws {
+        updateConsent(.metadataOnly)
+        try store.save(buffer.snapshot)
     }
 
     // MARK: Uploading
@@ -309,10 +321,10 @@ public actor TracePipeline {
         trace.inputTokens = max(0, trace.inputTokens)
         trace.outputTokens = max(0, trace.outputTokens)
         trace.toolCallCount = max(0, trace.toolCallCount)
-        trace.feature = Identifier.sanitize(trace.feature)
+        trace.feature = Identifier.sanitizeLabel(trace.feature)
         trace.modelID = Identifier.sanitize(trace.modelID)
         trace.promptVersion = Identifier.sanitize(trace.promptVersion)
-        trace.errorCode = trace.errorCode.map(Identifier.sanitize)
+        trace.errorCode = trace.errorCode.map(Identifier.sanitizeLabel)
         trace.content = redaction.content(trace.content, consent: consent)
         return trace
     }

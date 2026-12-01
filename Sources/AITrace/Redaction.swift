@@ -11,11 +11,13 @@ public enum ConsentState: String, Codable, Sendable, CaseIterable {
 /// Best-effort removal of obvious personal data from free text.
 ///
 /// This is deliberately a *second* line of defence. The first is structural:
-/// without `ConsentState.contentSharing` there is no free text on the wire at
-/// all. When content *is* shared, the scrubber replaces email addresses and
-/// long digit runs (phone, card, account and ID numbers) and truncates at a
-/// word boundary. It does not find names, street addresses or anything a
-/// regex cannot see, and the README says so.
+/// without `ConsentState.contentSharing` no prompt or response text is on the
+/// wire, and the identifier fields cannot carry prose. When content *is*
+/// shared, the scrubber replaces ASCII email addresses and runs of eight or
+/// more digits joined by spaces, `-`, `(`, `)` or `.` (optionally led by `+`),
+/// then truncates at a word boundary. Known misses, listed in the README:
+/// names, street addresses, non-ASCII addresses (`josé@…` keeps `josé`), and
+/// numbers split by `/`, `_` or line breaks.
 public struct PIIScrubber: Sendable, Equatable {
     public static let emailPlaceholder = "[email]"
     public static let numberPlaceholder = "[number]"
@@ -111,11 +113,11 @@ public struct RedactionPolicy: Sendable, Equatable {
     ) -> UploadTrace {
         UploadTrace(
             id: Identifier.sanitize(record.id), // TracePipeline rejects ids this would change
-            feature: Identifier.sanitize(record.feature),
+            feature: Identifier.sanitizeLabel(record.feature),
             modelID: Identifier.sanitize(record.modelID),
             promptVersion: Identifier.sanitize(record.promptVersion),
             outcome: record.outcome,
-            errorCode: record.errorCode.map(Identifier.sanitize),
+            errorCode: record.errorCode.map(Identifier.sanitizeLabel),
             // Clamped again here: TraceRecord's fields are public vars, so a
             // value set after init has not been through its clamps.
             ttftMilliseconds: max(0, record.ttftMilliseconds),

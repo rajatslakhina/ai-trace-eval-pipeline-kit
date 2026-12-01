@@ -374,6 +374,19 @@ final class ModelSwapReplayTests: XCTestCase {
         XCTAssertEqual(small.pipeline.rejectedInvalidID, 0)
     }
 
+    func testInvalidModelOrPromptIdsAreRefusedUpFront() async {
+        for mutate in [{ (s: inout ModelSwapScenario) in s.promptVersion = "summarize v7" },
+                       { (s: inout ModelSwapScenario) in s.baselineModel = "" }] {
+            var scenario = ModelSwapScenario()
+            scenario.tracesPerCohort = 500
+            mutate(&scenario)
+            let result = await ModelSwapReplay.run(scenario)
+            XCTAssertEqual(result.pipeline.recorded, 0)
+            XCTAssertEqual(result.storedTraces, 0)
+            XCTAssertNil(result.negativeFeedbackVerdict)
+        }
+    }
+
     func testFaultProbabilitiesAreClampedOnAssignment() {
         var faults = FaultPlan()
         faults.lostAckProbability = 7

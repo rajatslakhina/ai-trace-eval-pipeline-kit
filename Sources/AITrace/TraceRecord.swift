@@ -102,10 +102,12 @@ public enum SamplingReason: String, Codable, Sendable, CaseIterable {
 
 /// The wire schema: the only shape that ever leaves the device.
 ///
-/// Every string field except `content` is an identifier that has been through
-/// `Identifier.sanitize`, so a feature cannot smuggle user text out through,
-/// say, the `feature` or `errorCode` field. `content` is `nil` unless the user
-/// granted content sharing.
+/// Every string field except `content` has been through `Identifier.sanitize`
+/// (and `feature` / `errorCode` through the stricter `Identifier.sanitizeLabel`),
+/// so a feature cannot put prose, an email address or a long number into them.
+/// A single word (a first name, say) still passes the whitelist: set these
+/// fields from code constants, never from user input. `content` is `nil`
+/// unless the user granted content sharing.
 public struct UploadTrace: Codable, Sendable, Equatable {
     public static let currentSchemaVersion = 1
 
@@ -185,7 +187,10 @@ public enum Identifier {
 
     /// Returns `value` if it is 1...64 ASCII characters from
     /// `[A-Za-z0-9._:-]`, otherwise `Identifier.invalid`. This is a whitelist,
-    /// not a scrubber: anything that looks like prose is replaced wholesale.
+    /// not a scrubber: anything with spaces, `@` or other punctuation is
+    /// replaced wholesale. It cannot tell a code constant from a single word
+    /// or a digit string, so model ids with dates (`claude-x-20250929`) and
+    /// UUIDs pass; see `sanitizeLabel` for the fields that never need digits.
     public static func sanitize(_ value: String) -> String {
         let scalars = value.unicodeScalars
         guard !scalars.isEmpty, scalars.count <= maxLength else { return invalid }
@@ -198,5 +203,18 @@ public enum Identifier {
             }
         }
         return value
+    }
+
+    /// `sanitize`, plus a refusal of anything that looks like a phone, card,
+    /// account or date number (the scrubber's long-digit-run pattern). Used for
+    /// `feature` and `errorCode`, which are labels chosen in code and have no
+    /// reason to carry eight or more digits, so `07700-900123` or
+    /// `4111-1111-1111-1111` in an error code is replaced too.
+    public static func sanitizeLabel(_ value: String) -> String {
+        let candidate = sanitize(value)
+        guard candidate != invalid else { return invalid }
+        guard let number = PIIScrubber.compiled?.number else { return invalid } // fail closed
+        let range = NSRange(candidate.startIndex..<candidate.endIndex, in: candidate)
+        return number.firstMatch(in: candidate, options: [], range: range) == nil ? candidate : invalid
     }
 }

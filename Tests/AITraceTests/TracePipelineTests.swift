@@ -217,6 +217,25 @@ final class TracePipelineTests: XCTestCase {
         XCTAssertEqual(stats.rejectedOnRestore, 4)
     }
 
+    /// Revoking in memory leaves a saved snapshot's text on disk; the
+    /// combined call overwrites it.
+    func testRevokeContentSharingAlsoRewritesTheSnapshotOnDisk() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("aitrace-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let store = FileSnapshotStore(url: url)
+        let p = pipeline(ScriptedSink(), consent: .contentSharing)
+        await p.record(tailRecord("t1", content: TraceContent(prompt: "secret", response: "r")))
+        try store.save(await p.pendingSnapshot())
+
+        await p.updateConsent(.metadataOnly)
+        XCTAssertEqual(try store.load().first?.content?.prompt, "secret", "updateConsent alone leaves the file as it was")
+
+        try await p.revokeContentSharing(persistingTo: store)
+        XCTAssertEqual(try store.load().count, 1)
+        XCTAssertNil(try store.load().first?.content)
+        do { let actual = await p.currentConsent; XCTAssertEqual(actual, .metadataOnly) }
+    }
+
     func testSnapshotRoundTripsThroughAFileAndRestoreHonoursConsentAndLimits() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("aitrace-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: url) }

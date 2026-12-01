@@ -7,11 +7,12 @@
 /// assignment, so a scenario can never make `run` trap.
 public struct ModelSwapScenario: Sendable, Equatable {
     /// Model and prompt ids must be valid, distinct `Identifier`s.
-    /// * Each trace id is `replay-<seed>-<model>-<index>`. If that id would be
-    ///   invalid for either model at any index (a disallowed character, or a
-    ///   model id long enough to push the id past 64 characters), `run`
-    ///   records nothing and returns `nil` verdicts, rather than letting one
-    ///   cohort silently lose its later traces.
+    /// * If either model id or the prompt version is not a valid identifier,
+    ///   or the trace id `replay-<seed>-<model>-<index>` would be invalid at
+    ///   any index (a model id long enough to push it past 64 characters),
+    ///   `run` records nothing and returns `nil` verdicts, rather than storing
+    ///   traces under `invalid-identifier` or letting one cohort silently lose
+    ///   its later traces.
     /// * If the baseline and candidate cohorts are identical, comparing them
     ///   would be meaningless, so `run` likewise records nothing.
     public var baselineModel: String
@@ -120,7 +121,9 @@ public enum ModelSwapReplay {
         // cohort without warning: refuse both up front. The longest id is the
         // one with the highest index.
         let requested = max(0, scenario.tracesPerCohort)
-        let idsValid = cohorts.allSatisfy { cohort in
+        let namesValid = [scenario.baselineModel, scenario.candidateModel, scenario.promptVersion]
+            .allSatisfy { Identifier.sanitize($0) == $0 }
+        let idsValid = namesValid && cohorts.allSatisfy { cohort in
             let longest = "replay-\(scenario.seed)-\(cohort.key.modelID)-\(max(0, requested - 1))"
             return Identifier.sanitize(longest) == longest
         }
