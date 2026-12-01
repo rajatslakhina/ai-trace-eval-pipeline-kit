@@ -31,7 +31,40 @@ final class PIIScrubberTests: XCTestCase {
     func testOverlongAddressStraddlingTheCutLeavesNoFragment() throws {
         let local = String(repeating: "q", count: 300)
         let scrubbed = try XCTUnwrap(PIIScrubber(maxCharacters: 10).scrub("hi " + local + "@example.com"))
-        XCTAssertEqual(scrubbed, "hi ")
+        XCTAssertEqual(scrubbed, "hi")
+    }
+
+    /// Builds text in which an earlier long run (`head`) shrinks to a
+    /// placeholder, so a token straddling the *scan window's* edge would land
+    /// inside the output limit after scrubbing (the path the first fix missed).
+    static func textCrossingTheScanWindow(
+        head: String = "ref " + String(repeating: "7", count: 600),
+        token: String, maxCharacters: Int, offsetBeforeEdge: Int
+    ) -> String {
+        let tokenStart = maxCharacters + PIIScrubber.boundaryMargin - offsetBeforeEdge
+        var text = head
+        while text.count < tokenStart - 1 { text += " w" }
+        return String(text.prefix(tokenStart - 1)) + " " + token + " and then some more words after it"
+    }
+
+    func testCardCrossingTheScanWindowAfterAnEarlierLongNumberLeavesNoDigits() throws {
+        for card in ["4111111111111111", "4111 1111 1111 1111", "4111-1111-1111-1111"] {
+            let text = Self.textCrossingTheScanWindow(token: card, maxCharacters: 2_000, offsetBeforeEdge: 7)
+            let scrubbed = try XCTUnwrap(PIIScrubber(maxCharacters: 2_000).scrub(text))
+            XCTAssertFalse(scrubbed.contains("4111"), "leaked part of \(card)")
+            XCTAssertLessThanOrEqual(scrubbed.count, 2_000)
+        }
+    }
+
+    func testAddressCrossingTheScanWindowAfterAnEarlierLongAddressLeavesNoFragment() throws {
+        let text = Self.textCrossingTheScanWindow(
+            head: String(repeating: "e", count: 700) + "@example.com",
+            token: String(repeating: "q", count: 40) + "@example.com",
+            maxCharacters: 2_000, offsetBeforeEdge: 10
+        )
+        let scrubbed = try XCTUnwrap(PIIScrubber(maxCharacters: 2_000).scrub(text))
+        XCTAssertFalse(scrubbed.contains("qqqq"))
+        XCTAssertFalse(scrubbed.contains("eeee"))
     }
 
     /// A number straddling the cut must not leave its leading digits behind.

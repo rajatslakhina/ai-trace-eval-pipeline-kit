@@ -357,6 +357,23 @@ final class ModelSwapReplayTests: XCTestCase {
         XCTAssertNil(result.failureVerdict)
     }
 
+    /// A 47-character model id fits the 64-character trace id only up to
+    /// index 9,999; refusing up front beats silently truncating one cohort.
+    func testModelIdThatWouldOverflowTheTraceIdIsRefusedUpFront() async {
+        var scenario = ModelSwapScenario()
+        scenario.candidateModel = String(repeating: "m", count: 47)
+        scenario.tracesPerCohort = 20_000
+        let result = await ModelSwapReplay.run(scenario)
+        XCTAssertEqual(result.pipeline.recorded, 0)
+        XCTAssertEqual(result.pipeline.rejectedInvalidID, 0)
+        XCTAssertNil(result.negativeFeedbackVerdict)
+
+        scenario.tracesPerCohort = 2_000 // highest index 1,999 fits
+        let small = await ModelSwapReplay.run(scenario)
+        XCTAssertEqual(small.pipeline.recorded, 4_000)
+        XCTAssertEqual(small.pipeline.rejectedInvalidID, 0)
+    }
+
     func testFaultProbabilitiesAreClampedOnAssignment() {
         var faults = FaultPlan()
         faults.lostAckProbability = 7

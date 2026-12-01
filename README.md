@@ -74,7 +74,7 @@ flowchart LR
 
 **The sampling hash is FNV-1a plus a MurmurHash3 finalizer, not `Hasher`.** `Hasher` is seeded per process, so a retry or a server-side recomputation would reach a different keep/drop decision. Plain FNV-1a was tried first and *failed this package's own uniformity test*: thresholding its high bits kept about 14% of sequential ids at a 10% rate. The finalizer fixed it, and a test now checks that raw FNV fails the same uniformity test.
 
-**Privacy is structural first, regex second.** Without content consent, the wire type has no field that can carry free text. `content` is `nil`, and `feature`, `modelID`, `promptVersion` and `errorCode` must each be 1–64 characters from `[A-Za-z0-9._:-]`, or they are replaced with `invalid-identifier`. A feature cannot leak a prompt by putting it in an error code. Traces restored from a snapshot go back through the same checks, plus a consistency check on their sampling probability. With consent, the scrubber removes emails and long digit runs, then truncates at a word boundary. If its patterns ever failed to compile, the text is dropped (it fails closed). *Rejected:* on-device NER for names and addresses. It is heavy and probabilistic, and it would let this README claim more than the code can guarantee.
+**Privacy is structural first, regex second.** Without content consent, the wire type has no field that can carry free text. `content` is `nil`, and `feature`, `modelID`, `promptVersion` and `errorCode` must each be 1–64 characters from `[A-Za-z0-9._:-]`, or they are replaced with `invalid-identifier`. A feature cannot leak a prompt by putting it in an error code. Traces restored from a snapshot go back through the same checks, plus a consistency check on their sampling probability. With consent, the scrubber removes emails and long digit runs from a bounded window (first dropping any token cut by the window's edge, so nothing is scrubbed half-seen), then truncates at a word boundary. If its patterns ever failed to compile, the text is dropped (it fails closed). *Rejected:* on-device NER for names and addresses. It is heavy and probabilistic, and it would let this README claim more than the code can guarantee.
 
 **Delivery is at least once, made effectively once by idempotent ingest.** A trace's id is its idempotency key. A trace leaves the buffer only when a receipt names it as accepted, duplicate or rejected. Ids the receipt does not mention wait for the next flush rather than being re-sent in a hot loop. *Rejected:* exactly-once via two-phase acknowledgement. A phone cannot hold a transaction open across a network partition, and deduplicating on the server is cheap.
 
@@ -142,12 +142,12 @@ for cohort in QualityReport.cohorts(from: await sink.traces) {
 Add the package:
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/ai-trace-eval-pipeline-kit.git", from: "1.0.4")
+.package(url: "https://github.com/rajatslakhina/ai-trace-eval-pipeline-kit.git", from: "1.0.5")
 ```
 
 ## Tests
 
-81 XCTest cases in `Tests/AITraceTests`. The ones worth reading are those that would **fail against a plausible broken implementation**:
+84 XCTest cases in `Tests/AITraceTests`. The ones worth reading are those that would **fail against a plausible broken implementation**:
 
 * `testIntervalsAreCalibratedNearTheirNominal95Percent` and `testCalibrationCheckRejectsKishIntervals`: 300 simulated head + tail samples. The real intervals must cover the true rate 92–98% of the time. The rejected Kish design must over-cover and be much wider.
 * `testEffectiveSampleSizeFollowsTheTwoPartVariance`: unequal weights pin the variance formula. A raw count or Kish's formula fails it.
@@ -156,14 +156,14 @@ Add the package:
 * `testUnweightedEstimateOfTheSameSampleMissesTheTrueRate`: the coverage check, pointed at the naive estimator, must fail.
 * `testPrivacyCheckerCatchesAPolicyThatIgnoresConsentOrSkipsSanitising` and `testRestoreRevalidatesSnapshotTraces`: the privacy checks, pointed at a leaky policy and at a tampered snapshot.
 * `testEvictionInvariantCatchesPlainFIFO`: the eviction checker, pointed at a ring buffer, must find a tail trace evicted while a head trace was evictable.
-* `testNumberStraddlingTheTruncationPointIsNotPartiallyLeaked` and `testOverlongAddressStraddlingTheCutLeavesNoFragment`: the obvious truncate-then-scrub order leaks the first digits of a card number, and the test proves the contrast case leaks.
+* `testNumberStraddlingTheTruncationPointIsNotPartiallyLeaked`, `testOverlongAddressStraddlingTheCutLeavesNoFragment` and the two `…CrossingTheScanWindow…` tests: the obvious truncate-then-scrub order leaks the first digits of a card number (the test proves the contrast case leaks). A number or address cut at the edge of the scan window leaked too, until 1.0.5 started dropping partial tokens at that edge before scrubbing. These tests pin both paths.
 * `testConsentRevokedMidRetryStripsTextFromTheNextAttempt` and `testSecondFlushWhileOneIsSuspendedReturnsImmediatelyAndRecordingContinues`: real interleavings, with a send held open inside the actor.
 * `testBufferPressureIsCountedAndBiasesTheEstimateUpward`: the failure mode the limits section warns about, made visible.
 * `testExtremeInputsNeitherTrapNorExceedTheCeiling`: it found a real `Int.min - 1` trap in the first draft of the backoff code.
 
 ## Verification
 
-* Locally on Xcode 27.2 / Swift 6.4.2 (macOS): `rm -rf .build && swift build -Xswiftc -warnings-as-errors` builds clean with zero warnings, and `swift test -Xswiftc -warnings-as-errors` runs 81 tests with 0 failures.
+* Locally on Xcode 27.2 / Swift 6.4.2 (macOS): `rm -rf .build && swift build -Xswiftc -warnings-as-errors` builds clean with zero warnings, and `swift test -Xswiftc -warnings-as-errors` runs 84 tests with 0 failures.
 * CI ([Actions](https://github.com/rajatslakhina/ai-trace-eval-pipeline-kit/actions/workflows/ci.yml)) runs the same two commands on GitHub's `macos-15` runner with its default Xcode (the job prints the version), plus an `xcodebuild` of the library for the generic iOS Simulator destination, all with warnings as errors.
 * The [demo app](https://github.com/rajatslakhina/ai-trace-eval-pipeline-kit-demo-app) resolves this package from GitHub and was run on an iOS Simulator. Its README has the details and screenshots.
 

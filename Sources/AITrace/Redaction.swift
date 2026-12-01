@@ -46,10 +46,22 @@ public struct PIIScrubber: Sendable, Equatable {
     public func scrub(_ text: String) -> String? {
         guard let compiled = Self.compiled else { return nil }
 
-        // Bound the regex work, but scrub a margin past the cut so a number or
-        // address straddling it is replaced whole before the final truncation
-        // (otherwise its first few digits would survive the cut unscrubbed).
-        var output = String(text.prefix(maxCharacters.saturatingAdd(Self.boundaryMargin)))
+        // 1. Bound the regex work to a window a little longer than the output.
+        //    If the text runs past the window, whatever straddles the window's
+        //    edge cannot be matched whole (an address whose "@" lies beyond it,
+        //    a card number cut to 7 digits), so drop that trailing fragment
+        //    before scrubbing: the partial word, plus any trailing run of
+        //    digits and number separators ("4111 11").
+        let windowLength = maxCharacters.saturatingAdd(Self.boundaryMargin)
+        var output: String
+        if let windowEnd = text.index(text.startIndex, offsetBy: windowLength, limitedBy: text.endIndex),
+           windowEnd != text.endIndex {
+            output = Self.droppingPartialTrailingToken(String(text[..<windowEnd]))
+        } else {
+            output = text
+        }
+
+        // 2. Scrub the window. Everything left in it was seen whole by the patterns.
         for (regex, placeholder) in [(compiled.email, Self.emailPlaceholder), (compiled.number, Self.numberPlaceholder)] {
             let range = NSRange(output.startIndex..<output.endIndex, in: output)
             output = regex.stringByReplacingMatches(
@@ -57,16 +69,27 @@ public struct PIIScrubber: Sendable, Equatable {
                 withTemplate: NSRegularExpression.escapedTemplate(for: placeholder)
             )
         }
+
+        // 3. Truncate the *scrubbed* text at a word boundary. Cutting here can
+        //    only shorten text the patterns already accepted.
         guard output.count > maxCharacters else { return output }
-        // The cut falls inside the text. If it falls inside a word, drop that
-        // word's fragment too: an address or number longer than the margin
-        // could otherwise leave its first characters behind unscrubbed.
         var clipped = String(output.prefix(maxCharacters))
         let next = output[output.index(output.startIndex, offsetBy: maxCharacters)]
         if !next.isWhitespace {
             while let last = clipped.last, !last.isWhitespace { clipped.removeLast() }
         }
         return clipped
+    }
+
+    /// Removes a trailing partial word, then any trailing digits and number
+    /// separators, so nothing that was cut mid-token reaches the patterns.
+    static func droppingPartialTrailingToken(_ text: String) -> String {
+        var result = text
+        while let last = result.last, !last.isWhitespace { result.removeLast() }
+        while let last = result.last, last.isNumber || " -().+".contains(last) || last.isWhitespace {
+            result.removeLast()
+        }
+        return result
     }
 
     static let boundaryMargin = 128

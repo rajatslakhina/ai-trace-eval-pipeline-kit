@@ -7,13 +7,13 @@
 /// assignment, so a scenario can never make `run` trap.
 public struct ModelSwapScenario: Sendable, Equatable {
     /// Model and prompt ids must be valid, distinct `Identifier`s.
-    /// * Each trace id is built from the model id, so a model id with a
-    ///   disallowed character (or long enough to push the trace id past 64
-    ///   characters) makes every record fail with `.invalidID`: nothing
-    ///   reaches the ledger and the verdicts come back `nil`.
+    /// * Each trace id is `replay-<seed>-<model>-<index>`. If that id would be
+    ///   invalid for either model at any index (a disallowed character, or a
+    ///   model id long enough to push the id past 64 characters), `run`
+    ///   records nothing and returns `nil` verdicts, rather than letting one
+    ///   cohort silently lose its later traces.
     /// * If the baseline and candidate cohorts are identical, comparing them
-    ///   would be meaningless, so `run` records nothing and returns `nil`
-    ///   verdicts.
+    ///   would be meaningless, so `run` likewise records nothing.
     public var baselineModel: String
     public var candidateModel: String
     public var promptVersion: String
@@ -115,8 +115,16 @@ public enum ModelSwapReplay {
         ]
         let flushEvery = max(1, scenario.flushEvery)
         var cancelled = false
-        // Two names for one cohort would compare a cohort with itself.
-        let traces = scenario.baselineKey == scenario.candidateKey ? 0 : max(0, scenario.tracesPerCohort)
+        // Two names for one cohort would compare a cohort with itself, and an
+        // id that only becomes invalid at high indexes would truncate one
+        // cohort without warning: refuse both up front. The longest id is the
+        // one with the highest index.
+        let requested = max(0, scenario.tracesPerCohort)
+        let idsValid = cohorts.allSatisfy { cohort in
+            let longest = "replay-\(scenario.seed)-\(cohort.key.modelID)-\(max(0, requested - 1))"
+            return Identifier.sanitize(longest) == longest
+        }
+        let traces = (scenario.baselineKey == scenario.candidateKey || !idsValid) ? 0 : requested
 
         for index in 0..<traces {
             if Task.isCancelled { cancelled = true; break }
