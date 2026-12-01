@@ -213,6 +213,9 @@ public actor TracePipeline {
         // than being re-sent in a hot loop within this one.
         var sentThisFlush: Set<String> = []
         while true {
+            // Forget ids that have left the buffer, so this set stays bounded
+            // by BufferLimits.maxCount however long the flush runs.
+            sentThisFlush.formIntersection(buffer.ids)
             let exhausted = buffer.removeExhausted(maxAttempts: retry.maxDeliveryAttempts)
             stats.bump(\.droppedUndeliverable, by: exhausted.count)
 
@@ -286,15 +289,23 @@ public actor TracePipeline {
     /// Everything still on the device, for `SnapshotStore` to persist.
     public func pendingSnapshot() -> [UploadTrace] { buffer.snapshot }
 
-    /// Re-applies the wire-boundary rules to a restored trace: a valid id and
-    /// schema version, a usable inclusion probability, whitelisted identifier
-    /// fields, and content only under content-sharing consent (re-scrubbed).
-    /// Returns `nil` for a trace that must not be uploaded.
+    /// Re-applies the rules a fresh record goes through to a restored trace:
+    /// a valid id and schema version; an inclusion probability the sampler
+    /// could have produced (in `(0, 1]`, and exactly 1 for a tail reason);
+    /// non-negative counts and durations; whitelisted identifier fields; and
+    /// content only under content-sharing consent, re-scrubbed. Returns `nil`
+    /// for a trace that must not be uploaded.
     static func revalidate(_ trace: UploadTrace, consent: ConsentState, redaction: RedactionPolicy) -> UploadTrace? {
         guard trace.schemaVersion == UploadTrace.currentSchemaVersion,
               Identifier.sanitize(trace.id) == trace.id,
-              trace.estimatorWeight != nil else { return nil }
+              trace.estimatorWeight != nil,
+              !trace.samplingReason.isTail || trace.inclusionProbability == 1 else { return nil }
         var trace = trace
+        trace.ttftMilliseconds = max(0, trace.ttftMilliseconds)
+        trace.totalMilliseconds = max(0, trace.totalMilliseconds)
+        trace.inputTokens = max(0, trace.inputTokens)
+        trace.outputTokens = max(0, trace.outputTokens)
+        trace.toolCallCount = max(0, trace.toolCallCount)
         trace.feature = Identifier.sanitize(trace.feature)
         trace.modelID = Identifier.sanitize(trace.modelID)
         trace.promptVersion = Identifier.sanitize(trace.promptVersion)

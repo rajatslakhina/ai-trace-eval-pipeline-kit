@@ -6,8 +6,12 @@
 /// Every numeric field is clamped to a valid range both in `init` and on
 /// assignment, so a scenario can never make `run` trap.
 public struct ModelSwapScenario: Sendable, Equatable {
-    /// Model and prompt ids must be valid `Identifier`s, or they are sent as
-    /// `invalid-identifier` and the two cohorts cannot be told apart.
+    /// Model and prompt ids must be valid, distinct `Identifier`s. Each trace
+    /// id is built from the model id, so a model id with a disallowed
+    /// character (or long enough to push the trace id past 64 characters)
+    /// makes every record fail with `.invalidID`, and identical baseline and
+    /// candidate ids collide as `.duplicateID`. Either way nothing reaches
+    /// the ledger and the verdicts come back `nil` or `.insufficientData`.
     public var baselineModel: String
     public var candidateModel: String
     public var promptVersion: String

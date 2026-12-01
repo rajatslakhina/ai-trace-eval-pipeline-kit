@@ -198,15 +198,23 @@ final class TracePipelineTests: XCTestCase {
         badWeight.inclusionProbability = 0
         var future = makeUpload("ok-3", reason: .failure, probability: 1)
         future.schemaVersion = 99
+        // A tail reason with a head-style probability: the sampler never produces it.
+        let impossibleTail = makeUpload("ok-4", reason: .negativeFeedback, probability: 0.1)
+        var negativeCounts = makeUpload("ok-5", reason: .head, probability: 0.1)
+        negativeCounts.inputTokens = -50
+        negativeCounts.totalMilliseconds = -1
 
-        let p = pipeline(ScriptedSink(), consent: .contentSharing, restoring: [prose, badID, badWeight, future])
+        let p = pipeline(ScriptedSink(), consent: .contentSharing,
+                         restoring: [prose, badID, badWeight, future, impossibleTail, negativeCounts])
         let snapshot = await p.pendingSnapshot()
-        XCTAssertEqual(snapshot.map(\.id), ["ok-1"])
+        XCTAssertEqual(snapshot.map(\.id), ["ok-1", "ok-5"])
         XCTAssertEqual(snapshot.first?.feature, Identifier.invalid)
         XCTAssertEqual(snapshot.first?.content?.prompt, "mail [email]", "content is re-scrubbed on restore")
+        XCTAssertEqual(snapshot.last?.inputTokens, 0, "negative counts are clamped like a fresh record's")
+        XCTAssertEqual(snapshot.last?.totalMilliseconds, 0)
         let stats = await p.stats
-        XCTAssertEqual(stats.restored, 1)
-        XCTAssertEqual(stats.rejectedOnRestore, 3)
+        XCTAssertEqual(stats.restored, 2)
+        XCTAssertEqual(stats.rejectedOnRestore, 4)
     }
 
     func testSnapshotRoundTripsThroughAFileAndRestoreHonoursConsentAndLimits() async throws {

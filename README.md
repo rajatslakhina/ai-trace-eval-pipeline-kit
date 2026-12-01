@@ -7,7 +7,7 @@
 ![Platforms](https://img.shields.io/badge/platforms-iOS%2017%20%7C%20macOS%2014-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-**Demo app:** [ai-trace-eval-pipeline-kit-demo-app](https://github.com/rajatslakhina/ai-trace-eval-pipeline-kit-demo-app) is an iOS app that runs everything below on a Simulator, with screenshots.
+**Demo app:** [ai-trace-eval-pipeline-kit-demo-app](https://github.com/rajatslakhina/ai-trace-eval-pipeline-kit-demo-app) is an iOS app that runs the model-swap replay, the tight-buffer failure mode and the privacy boundary on a Simulator, with screenshots.
 
 ---
 
@@ -25,7 +25,7 @@ Here is the bundled replay: 20,000 interactions per model, 10% head sampling, an
 
 Read naively, the dashboard says more than a quarter of your baseline's answers get a thumbs-down. The weighted estimate covers the true rate for both models, and the release gate flags the candidate as a regression because the two intervals do not overlap.
 
-The failure rate was configured to rise too, from 1.0% to 1.2% (0.99% → 1.09% in this run's population). At this volume the gate cannot separate a 0.1-point change from noise. It reports *no significant change* instead of guessing, and a separate test with no real change checks that it does not raise false alarms.
+The failure rate was configured to rise too, from 1.0% to 1.2% (0.995% → 1.09% in this run's population). At this volume the gate cannot separate a 0.1-point change from noise. It reports *no significant change* instead of guessing, and a separate test with no real change checks that it does not raise false alarms.
 
 Behind those numbers, 40,000 interactions became 6,389 kept traces. They were sent in 491 batches through 44 outages and 47 lost acknowledgements, and every kept trace was stored exactly once. When an acknowledgement was lost, the pipeline re-sent the batch and the ledger answered "duplicate" instead of storing it twice; 643 traces were settled that way. Nothing was lost after sampling (`PipelineStats.lostAfterSampling == 0`), which is the condition for trusting the estimate. See [the limits](#honest-limits) for what happens when it isn't zero.
 
@@ -70,11 +70,11 @@ flowchart LR
 
 **Sampling is decided once the interaction has finished, so the tail rules can see the outcome.** Head-only sampling decides at request time and throws away most of the failures you need to debug. The cost is a kept set that is biased on purpose. AITrace pays that cost explicitly: every `UploadTrace` carries `inclusionProbability`, and `QualityEstimator` weights by its inverse. That is a Hájek estimator, the ratio form of Horvitz–Thompson. *Rejected:* uploading unsampled aggregate counters alongside the samples. That works, but it doubles the schema, and the counters cannot be sliced by fields you did not think to count up front.
 
-**Interval width comes from the estimator's actual variance, not from a rule of thumb.** The variance has two parts. One is the binomial term (which interactions happened). The other is the sampling term `Σ w(w−1)(y−r)²/N̂²` (which of them were kept). A trace kept with probability 1 adds nothing to the sampling term, which is why tail sampling costs so little precision. The interval is Wilson at the equivalent sample size `r(1−r)/Var`. *Rejected:* Wilson at Kish's effective sample size `(Σw)²/Σw²`, the first draft. Kish assumes the weights are unrelated to the outcome, but here every thumbs-down has weight 1. Across 300 simulated samples the Kish intervals covered the true rate 100% of the time and were 2.6× wider than necessary. The variance-based intervals covered it 95.0% of the time. Both numbers are pinned by tests.
+**Interval width comes from the estimator's actual variance, not from a rule of thumb.** The variance has two parts. One is the binomial term (which interactions happened). The other is the sampling term `Σ w(w−1)(y−r)²/N̂²` (which of them were kept). A trace kept with probability 1 adds nothing to the sampling term, which is why tail sampling costs so little precision. The interval is Wilson at the equivalent sample size `r(1−r)/Var`. *Rejected:* Wilson at Kish's effective sample size `(Σw)²/Σw²`, the first draft. Kish assumes the weights are unrelated to the outcome, but here every thumbs-down has weight 1. Across 300 simulated samples the Kish intervals covered the true rate 100% of the time and were 2.6× wider than necessary. The variance-based intervals covered it 95.0% of the time. Tests require these intervals to cover 92–98% of the time, and require Kish to over-cover (above 99%) with intervals more than 1.8× wider.
 
 **The sampling hash is FNV-1a plus a MurmurHash3 finalizer, not `Hasher`.** `Hasher` is seeded per process, so a retry or a server-side recomputation would reach a different keep/drop decision. Plain FNV-1a was tried first and *failed this package's own uniformity test*: thresholding its high bits kept about 14% of sequential ids at a 10% rate. The finalizer fixed it, and a test now checks that raw FNV fails the same uniformity test.
 
-**Privacy is structural first, regex second.** Without content consent, the wire type has no field that can carry free text. `content` is `nil`, and `feature`, `modelID`, `promptVersion` and `errorCode` must each be 1–64 characters from `[A-Za-z0-9._:-]`, or they are replaced with `invalid-identifier`. A feature cannot leak a prompt by putting it in an error code. Traces restored from a snapshot go back through the same checks. With consent, the scrubber removes emails and long digit runs, then truncates at a word boundary. If its patterns ever failed to compile, the text is dropped (it fails closed). *Rejected:* on-device NER for names and addresses. It is heavy and probabilistic, and it would let this README claim more than the code can guarantee.
+**Privacy is structural first, regex second.** Without content consent, the wire type has no field that can carry free text. `content` is `nil`, and `feature`, `modelID`, `promptVersion` and `errorCode` must each be 1–64 characters from `[A-Za-z0-9._:-]`, or they are replaced with `invalid-identifier`. A feature cannot leak a prompt by putting it in an error code. Traces restored from a snapshot go back through the same checks, plus a consistency check on their sampling probability. With consent, the scrubber removes emails and long digit runs, then truncates at a word boundary. If its patterns ever failed to compile, the text is dropped (it fails closed). *Rejected:* on-device NER for names and addresses. It is heavy and probabilistic, and it would let this README claim more than the code can guarantee.
 
 **Delivery is at least once, made effectively once by idempotent ingest.** A trace's id is its idempotency key. A trace leaves the buffer only when a receipt names it as accepted, duplicate or rejected. Ids the receipt does not mention wait for the next flush rather than being re-sent in a hot loop. *Rejected:* exactly-once via two-phase acknowledgement. A phone cannot hold a transaction open across a network partition, and deduplicating on the server is cheap.
 
@@ -140,7 +140,7 @@ let cohorts = QualityReport.cohorts(from: await sink.traces)
 Add the package:
 
 ```swift
-.package(url: "https://github.com/rajatslakhina/ai-trace-eval-pipeline-kit.git", from: "1.0.1")
+.package(url: "https://github.com/rajatslakhina/ai-trace-eval-pipeline-kit.git", from: "1.0.2")
 ```
 
 ## Tests
